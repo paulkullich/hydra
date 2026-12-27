@@ -3,8 +3,10 @@
 	url = git@github-CategoricalData-hydra-agents:CategoricalData/hydra-agents.git
 	branch = main
 	ignore = all
+	update = none
 [submodule "wiki"]
 	path = wiki
 	url = git@github-CategoricalData-hydra:CategoricalData/hydra.wiki.git
 	branch = master
 	ignore = all
+	update = none

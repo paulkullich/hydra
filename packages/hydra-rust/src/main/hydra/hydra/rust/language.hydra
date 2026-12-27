@@ -15,10 +15,12 @@ term rustLanguage = let literalVariants := fromList
     [
       LiteralVariant{`binary`},
       LiteralVariant{`boolean`},
+      LiteralVariant{`decimal`},
       LiteralVariant{float},
       LiteralVariant{integer},
       LiteralVariant{`string`}], floatTypes := fromList [FloatType{`float32`}, FloatType{`float64`}], integerTypes := fromList
     [
+      IntegerType{`bigint`},
       IntegerType{`int8`},
       IntegerType{`int16`},
       IntegerType{`int32`},
@@ -53,6 +55,7 @@ term rustLanguage = let literalVariants := fromList
       TypeVariant{annotated},
       TypeVariant{application},
       TypeVariant{`either`},
+      TypeVariant{`effect`},
       TypeVariant{function},
       TypeVariant{`forall`},
       TypeVariant{`list`},

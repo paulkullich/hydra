@@ -1,0 +1,7 @@
+[workspace]
+members = ["core/contracts", "core/frontend", "core/eval", "core/native", "hydra"]
+resolver = "3"
+default-members = ["hydra"]
+
+[profile.dev]
+debug = 0

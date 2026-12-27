@@ -1,0 +1,14 @@
+[package]
+name = "hydra"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+hydra-eval = { path = "../core/eval" }
+hydra-wire = { path = "../core/contracts" }
+hydra-frontend = { path = "../core/frontend" }
+rustyline = { version = "17.0.2", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }

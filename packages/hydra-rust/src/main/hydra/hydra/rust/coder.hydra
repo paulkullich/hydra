@@ -2,73 +2,238 @@
 ## Rust code generator: converts Hydra type and term modules to Rust source code
 module hydra.rust.coder
 
+import hydra.core.arity
 import hydra.core.environment
 import hydra.core.errors
 import hydra.core.file
 import hydra.core.formatting
+import hydra.core.graph
+import hydra.core.hoisting
 import hydra.core.lib.eithers as eithers
 import hydra.core.lib.equality
 import hydra.core.lib.lists as lists
 import hydra.core.lib.literals
 import hydra.core.lib.logic
 import hydra.core.lib.maps as maps
+import hydra.core.lib.math
 import hydra.core.lib.optionals as optionals
+import hydra.core.lib.ordering
 import hydra.core.lib.pairs
 import hydra.core.lib.sets as sets
 import hydra.core.lib.strings as strings
 import hydra.core.model as model
 import hydra.core.names
 import hydra.core.packaging
+import hydra.core.predicates
 import hydra.core.scoping
 import hydra.core.serialization
+import hydra.core.sorting
 import hydra.core.strip
+import hydra.core.substitution
+import hydra.core.typing
 import hydra.core.util
 import hydra.core.variables
 import hydra.rust.language
 import hydra.rust.serde
 import hydra.rust.syntax as syntax
 
+## The function at the head of nested applications, and the arguments in order. Type arguments may occur at any depth, since hoisting puts captured variables before them; all are moved to the head.
+term applicationSpine = λ`term`.
+  let go := λt, targs, args. case model.Term (deannotateTerm t) {
+        application app = go
+          (model.Application/function app)
+          targs
+          (lists.cons (model.Application/argument app) args),
+        typeApplication ta = go
+          (model.TypeApplicationTerm/body ta)
+          (lists.cons (model.TypeApplicationTerm/type ta) targs)
+          args,
+        _ = (applyTypes t targs, args)} in
+  go `term` [] []
+
+## Apply a term to each of the given arguments in turn
+term applyTerm = λ`fun`, args. lists.foldl
+    (λf, a. model.Term{application = model.Application{function = f, argument = a}})
+    `fun`
+    args
+
+## Apply a term to each of the given type arguments in turn
+term applyTypes = λ`term`, targs. lists.foldl
+    (λt, a. model.Term{typeApplication = model.TypeApplicationTerm{body = t, type = a}})
+    `term`
+    targs
+
+## The record fields, union variants and wrapped bodies which are stored behind a pointer, as keys made by 'fieldKey'. These are the ones which directly contain a member of the strongly connected component of their own type.
+term boxedFields = λtypes.
+  let components := topologicalSortComponents
+      (lists.map
+        (λnt. (first nt, sets.toList (freeVariablesInType (second nt))))
+        (maps.toList types)) in
+  let componentOf := maps.fromList
+      (lists.concat
+        (lists.map
+          (λcomp. lists.map (λn. (n, sets.fromList comp)) comp)
+          components)) in
+  let boxedOf := λnt.
+      let name := first nt in
+      let own := maps.findWithDefault sets.empty name componentOf in
+      let check := λowner, ft. ifElse
+            (sets.isEmpty (sets.intersection own (directTypeNames (model.FieldType/type ft))))
+            []
+            [fieldKey owner (model.FieldType/name ft)] in
+      case model.Type (second (splitForalls (second nt))) {
+        record rt = lists.concat (lists.map (check name) rt),
+        union rt = lists.concat
+            (lists.map
+              (λft. case model.Type (deannotateType (model.FieldType/type ft)) {
+                  record sfields = lists.concat
+                      (lists.map (check (fieldKey name (model.FieldType/name ft))) sfields),
+                  _ = check name ft})
+              rt),
+        wrap wt = check name model.FieldType{name = wrappedField, type = wt},
+        _ = []} in
+  sets.fromList (lists.concat (lists.map boxedOf (maps.toList types)))
+
+## The type names which a value of a given type contains without an indirection. Lists, sets, maps and functions are already indirect.
+term directTypeNames = λt. case model.Type (deannotateType t) {
+    application at = sets.union
+        (directTypeNames (model.ApplicationType/function at))
+        (directTypeNames (model.ApplicationType/argument at)),
+    either et = sets.union
+        (directTypeNames (model.EitherType/left et))
+        (directTypeNames (model.EitherType/right et)),
+    forall fa = directTypeNames (model.ForallType/body fa),
+    optional inner = directTypeNames inner,
+    pair pt = sets.union
+        (directTypeNames (model.PairType/first pt))
+        (directTypeNames (model.PairType/second pt)),
+    variable name = sets.singleton name,
+    _ = sets.empty}
+
+## The type which a projection, case statement or unwrap applies to, given the name of the type and the type arguments of the term. None if the type arguments are not known.
+term eliminatorDomain = λg, tname, targs. optionals.bind
+    (maps.lookup tname (Graph/schemaTypes g))
+    (λts. ifElse
+        (equal (lists.length targs) (typeParameterCount ts))
+        (given (lists.foldl
+          (λt, a. model.Type{application = model.ApplicationType{function = t, argument = a}})
+          model.Type{variable = tname}
+          targs))
+        none)
+
+## Encode the application of a term to one or more arguments. Annotations and type-level forms around the function are ignored, except for its type arguments.
+term encodeApplication = λcx, g, boxed, `fun`, args.
+  let head := deannotateAndDetypeTerm `fun` in
+  let arg := optionals.withDefault model.Term{`unit`} (lists.head args) in
+  let rest := lists.drop 1:int32 args in
+  let onHead := λe. encodeCalls cx g boxed e args in
+  let onRest := λe. encodeCalls cx g boxed e rest in
+  case model.Term head {
+    cases cs = eithers.bind (encodeMatch cx g boxed cs arg) onRest,
+    lambda lam = eithers.bind
+        (encodeTerm cx g boxed arg)
+        (λsarg. eithers.bind
+            (encodeTerm cx (extendGraphForLambda g lam) boxed (model.Lambda/body lam))
+            (λsbody. onRest
+                (rustBlock [rustLetStatement (rustLocalName (model.Lambda/parameter lam)) none sarg] sbody))),
+    project _ = eithers.bind (encodeTerm cx g boxed (applyTerm head [arg])) onRest,
+    unwrap _ = eithers.bind (encodeTerm cx g boxed (applyTerm head [arg])) onRest,
+    variable name = optionals.match
+        (globalTypeScheme g name)
+        (eithers.bind (encodePlace cx g boxed head) onHead)
+        (λts. encodeReference cx g boxed name ts (typeArguments `fun`) args),
+    _ = eithers.bind (encodeTerm cx g boxed head) onHead}
+
+## Encode the arguments of a call. An argument in a lazy position is passed as a closure, so that the callee decides whether to evaluate it.
+term encodeArguments = λcx, g, boxed, lazy, args. eithers.mapList
+    (λp. eithers.map
+        (λsarg. ifElse (first p) (rustClosure false [] sarg) sarg)
+        (encodeTerm cx g boxed (second p)))
+    (lists.zip lazy args)
+
+## Call a stored function with each of the given arguments in turn
+term encodeCalls = λcx, g, boxed, expr, args. eithers.map
+    (λsargs. lists.foldl (λf, a. rustMethodCall f "call" [a]) expr sargs)
+    (eithers.mapList (encodeTerm cx g boxed) args)
+
 ## Encode a Hydra union field as a Rust enum variant
-term encodeEnumVariant = λcx, g, ft.
-  let fname := model.Name/ (model.FieldType/name ft) in
+term encodeEnumVariant = λcx, g, boxed, tname, ft.
+  let fname := model.FieldType/name ft in
   let ftyp := model.FieldType/type ft in
   let dtyp := deannotateType ftyp in
-  let isUnit := case model.Type dtyp {unit _ = true, record rt = lists.isEmpty rt, _ = false} in
+  let variant := λbody. syntax.EnumVariant{name = rustIdent (capitalize (model.Name/ fname)), body = body} in
   ifElse
-    isUnit
-    (right syntax.EnumVariant{
-      name = capitalize fname,
-      body = syntax.EnumVariantBody{`unit`}})
+    (isUnitVariantType dtyp)
+    (right (variant syntax.EnumVariantBody{`unit`}))
     (case model.Type dtyp {
-      record rt = eithers.bind
-          (eithers.mapList (encodeStructField cx g) rt)
-          (λsfields. right syntax.EnumVariant{
-              name = capitalize fname,
-              body = syntax.EnumVariantBody{
-                struct = sfields}}),
-      _ = eithers.bind
-          (encodeType cx g ftyp)
-          (λsftyp. right syntax.EnumVariant{
-              name = capitalize fname,
-              body = syntax.EnumVariantBody{
-                tuple = [sftyp]}})})
+      record rt = eithers.map
+          (λsfields. variant syntax.EnumVariantBody{struct = sfields})
+          (eithers.mapList (encodeStructField cx g boxed (fieldKey tname fname)) rt),
+      _ = eithers.map
+          (λsftyp. variant syntax.EnumVariantBody{tuple = [sftyp]})
+          (encodeFieldType cx g boxed tname fname ftyp)})
 
-## Encode a Hydra literal value as a Rust expression
-term encodeLiteral = λlit. case model.Literal lit {
-    binary _ = left Error{other = OtherError{"unsupported literal: binary"}},
-    decimal _ = left Error{other = OtherError{"unsupported literal: decimal"}},
+## Encode the type of a record field, union variant or wrapped body. The pointer, if there is one, goes around the whole type, so that a field differs from a free-standing value of the same type only by the pointer.
+term encodeFieldType = λcx, g, boxed, tname, fname, ftyp. eithers.map
+    (λstyp. ifElse
+        (sets.member (fieldKey tname fname) boxed)
+        (rustRtType "P" [styp])
+        styp)
+    (encodeType cx g ftyp)
+
+## Encode a lambda as a stored function
+term encodeLambda = λcx, g, boxed, lam. eithers.bind
+    (eithers.mapOptional (encodeType cx g) (model.Lambda/domain lam))
+    (λsdom. eithers.map
+        (λsbody. rustCapture
+            (localNamesIn model.Term{lambda = lam})
+            (rustCall
+              (rustExprPathWith ["hydra_rt", "Fun"] "new" [])
+              [rustClosure
+                true
+                [syntax.ClosureParam{
+                  pattern = rustIdentPattern (rustLocalName (model.Lambda/parameter lam)),
+                  type = sdom}]
+                sbody]))
+        (encodeTerm cx (extendGraphForLambda g lam) boxed (model.Lambda/body lam)))
+
+## Encode a let term as a block. Bindings are emitted in dependency order, and those which take work are evaluated on first use: Hydra's let is lazy, and a binding may be meaningful only on some paths through the body.
+term encodeLet = λcx, g, boxed, lt.
+  let isLazy := λb. not (isCheapTerm (model.Binding/term b)) in
+  let g2 := extendGraphForLet (λ_, b. ifElse (isLazy b) (given model.Term{`unit`}) none) g lt in
+  let encodeBinding := λb. eithers.bind
+        (encodeTerm cx g2 boxed (model.Binding/term b))
+        (λsterm. eithers.map
+            (λstyp. ifElse
+                (isLazy b)
+                (rustLetStatement
+                  (rustLocalName (model.Binding/name b))
+                  (optionals.map (λt. rustRtType "Lazy" [t]) styp)
+                  (rustCapture
+                    (localNamesIn (model.Binding/term b))
+                    (rustCall
+                      (rustExprPathWith ["hydra_rt", "Lazy"] "new" [])
+                      [rustClosure true [] sterm])))
+                (rustLetStatement (rustLocalName (model.Binding/name b)) styp sterm))
+            (eithers.mapOptional
+              (λts. encodeType cx g (model.TypeScheme/body ts))
+              (model.Binding/typeScheme b))) in
+  eithers.bind
+    (eithers.bind (sortBindings (model.Let/bindings lt)) (eithers.mapList encodeBinding))
+    (λstmts. eithers.map (rustBlock stmts) (encodeTerm cx g2 boxed (model.Let/body lt)))
+
+## Encode a Hydra literal as a Rust expression. The numbers which Rust has no literals for, and binary values, are given as text.
+term encodeLiteral = λlit.
+  let quoted := λs. syntax.Expression{literal = syntax.Literal{string = s}} in
+  let fromText := λname, text. right (rustCall (rustRtPath name []) [quoted text]) in
+  case model.Literal lit {
+    binary b = fromText "binary" (binaryToBase64 b),
+    decimal d = fromText "decimal" (printDecimal d),
     boolean b = right syntax.Expression{literal = syntax.Literal{bool = b}},
-    string s = right syntax.Expression{literal = syntax.Literal{string = s}},
+    string s = right (rustCall (rustExprPathWith ["hydra_rt", "Str"] "from" []) [quoted s]),
     float fv = case model.FloatValue fv {
-        float32 f = right syntax.Expression{
-            literal = syntax.Literal{
-              float = syntax.FloatLiteral{
-                value = float32ToFloat64 f,
-                suffix = given "f32"}}},
-        float64 f = right syntax.Expression{
-            literal = syntax.Literal{
-              float = syntax.FloatLiteral{
-                value = f}}}},
+        float32 f = fromText "float32" (printFloat32 f),
+        float64 f = fromText "float64" (printFloat64 f)},
     integer iv = case model.IntegerValue iv {
         int8 i = right syntax.Expression{
             literal = syntax.Literal{
@@ -110,21 +275,18 @@ term encodeLiteral = λlit. case model.Literal lit {
               integer = syntax.IntegerLiteral{
                 value = uint64ToBigint i,
                 suffix = given "u64"}}},
-        bigint i = right syntax.Expression{
-            literal = syntax.Literal{
-              integer = syntax.IntegerLiteral{
-                value = i}}}}}
+        bigint i = fromText "bigint" (printBigint i)}}
 
 ## Encode a Hydra literal type as a Rust type
 term encodeLiteralType = λlt. case model.LiteralType lt {
-    binary _ = right (rustApply1 "Vec" (rustPath "u8")),
+    binary _ = right (rustRtType "List" [rustPath "u8"]),
     boolean _ = right (rustPath "bool"),
-    decimal _ = left Error{other = OtherError{"unsupported literal type: decimal"}},
+    decimal _ = right (rustRtType "Decimal" []),
     float ft = case model.FloatType ft {
-        float32 _ = right (rustPath "f32"),
-        float64 _ = right (rustPath "f64")},
+        float32 _ = right (rustRtType "F32" []),
+        float64 _ = right (rustRtType "F64" [])},
     integer it = case model.IntegerType it {
-        bigint _ = right (rustPathSegmented ["num", "BigInt"]),
+        bigint _ = right (rustRtType "BigInt" []),
         int8 _ = right (rustPath "i8"),
         int16 _ = right (rustPath "i16"),
         int32 _ = right (rustPath "i32"),
@@ -133,215 +295,312 @@ term encodeLiteralType = λlt. case model.LiteralType lt {
         uint16 _ = right (rustPath "u16"),
         uint32 _ = right (rustPath "u32"),
         uint64 _ = right (rustPath "u64")},
-    string _ = right (rustPath "String")}
+    string _ = right (rustRtType "Str" [])}
 
-## Encode a Hydra record projection as a Rust expression. Takes an optional argument for applied projections.
-term encodeProjectionElim = λcx, g, proj, marg.
-  let fname := convertCaseCamelToLowerSnake
-      (model.Name/ (model.Projection/fieldName proj))
-  in optionals.match
-    marg
-    (right (rustClosure
-      ["v"]
-      syntax.Expression{
-        fieldAccess = syntax.FieldAccessExpr{
-          object = rustExprPath "v",
-          field = fname}}))
-    (λarg. eithers.bind
-        (encodeTerm cx g arg)
-        (λsarg. right syntax.Expression{
-            fieldAccess = syntax.FieldAccessExpr{
-              object = sarg,
-              field = fname}}))
+## Encode a case statement which is applied to an argument
+term encodeMatch = λcx, g, boxed, cs, arg.
+  let tname := model.CaseStatement/typeName cs in
+  let encodeArm := λalt.
+      let fname := model.CaseAlternative/name alt in
+      let handler := model.CaseAlternative/handler alt in
+      let path := rustVariantPath tname fname in
+      eithers.bind
+        (requireVariantType g tname fname)
+        (λvtyp.
+          let lam := case model.Term (deannotateAndDetypeTerm handler) {
+              lambda lam = lam,
+              _ = let v := freshNameAvoiding
+                    model.Name{"v"}
+                    (freeVariablesInTerm handler)
+                in model.Lambda{parameter = v, body = applyTerm handler [model.Term{variable = v}]}} in
+          let param := rustLocalName (model.Lambda/parameter lam) in
+          let used := sets.member
+              (model.Lambda/parameter lam)
+              (freeVariablesInTerm (model.Lambda/body lam)) in
+          let isUnit := isUnitVariantType vtyp in
+          let isBoxed := sets.member (fieldKey tname fname) boxed in
+          let rebind := λe. [rustLetStatement param none e] in
+          eithers.map
+            (λsbody. syntax.MatchArm{
+                pattern = ifElse
+                  isUnit
+                  (syntax.Pattern{path = path})
+                  (syntax.Pattern{
+                    tupleStruct = syntax.TupleStructPattern{
+                      path = path,
+                      elements = [ifElse used (rustIdentPattern param) (syntax.Pattern{wildcard})]}}),
+                body = rustBlock
+                  (ifElse
+                    used
+                    (ifElse
+                      isUnit
+                      (rebind syntax.Expression{tuple = []})
+                      (ifElse isBoxed (rebind (rustUnbox (rustExprPath param))) []))
+                    [])
+                  sbody})
+            (encodeTerm cx (extendGraphForLambda g lam) boxed (model.Lambda/body lam))) in
+  eithers.bind
+    (eithers.mapList encodeArm (model.CaseStatement/cases cs))
+    (λarms. eithers.bind
+        (eithers.mapOptional (encodeTerm cx g boxed) (model.CaseStatement/default cs))
+        (λsdef. eithers.map
+            (λsarg. syntax.Expression{
+                match = syntax.MatchExpr{
+                  scrutinee = rustOperand sarg,
+                  arms = lists.concat2
+                      arms
+                      (optionals.match
+                        sdef
+                        (ifElse
+                          (lt (lists.length arms) (lists.length (unionFields g tname)))
+                          [rustUnreachableArm tname]
+                          [])
+                        (λe. [syntax.MatchArm{pattern = syntax.Pattern{wildcard}, body = e}]))}})
+            (encodeTerm cx g boxed arg)))
+
+## Encode a term as an expression which is only read, not consumed: a variable, or a field or wrapped body of another such expression. Any other term is encoded as a value.
+term encodePlace = λcx, g, boxed, `term`.
+  let dterm := deannotateAndDetypeTerm `term` in
+  let asValue := encodeTerm cx g boxed `term` in
+  case model.Term dterm {
+    application app = let arg := model.Application/argument app
+      in case model.Term (deannotateAndDetypeTerm (model.Application/function app)) {
+        project proj = eithers.map
+            (λobj. syntax.Expression{
+                fieldAccess = syntax.FieldAccessExpr{
+                  object = obj,
+                  field = rustFieldName (model.Name/ (model.Projection/fieldName proj))}})
+            (encodePlace cx g boxed arg),
+        unwrap _ = eithers.map
+            (λobj. syntax.Expression{tupleIndex = syntax.TupleIndexExpr{tuple = obj, index = 0:int32}})
+            (encodePlace cx g boxed arg),
+        _ = asValue},
+    variable name =
+      let local := rustExprPath (rustLocalName name) in
+      ifElse
+        (isLocalName name)
+        (right (ifElse (maps.member name (Graph/metadata g)) (rustMethodCall local "force" []) local))
+        asValue,
+    _ = asValue}
+
+## Encode a reference to a term definition or primitive, applied to zero or more arguments. Rust calls take all arguments at once, so a partial application becomes a lambda, and any further arguments go to the resulting function.
+term encodeReference = λcx, g, boxed, name, ts, targs, args.
+  let arity := typeSchemeArity ts in
+  let known := equal (lists.length targs) (lists.length (model.TypeScheme/variables ts)) in
+  let taken := lists.take arity args in
+  let onCallee := λe. encodeCalls cx g boxed e (lists.drop arity args) in
+  ifElse
+    (lt (lists.length args) arity)
+    (encodeTerm cx g boxed (etaExpand name ts targs args))
+    (ifElse
+      (equal (model.Name/ name) "hydra.core.lib.logic.ifElse")
+      (eithers.bind
+        (eithers.mapList (encodeTerm cx g boxed) taken)
+        (λsargs. optionals.match
+            (rustIf sargs)
+            (left Error{other = OtherError{"malformed conditional"}})
+            onCallee))
+      (eithers.bind
+        (eithers.mapList (encodeType cx g) (ifElse known targs []))
+        (λstargs. eithers.bind
+            (encodeArguments cx g boxed (lazyParameters g name arity) taken)
+            (λsargs. onCallee (rustCall (rustTermPath name stargs) sargs)))))
 
 ## Encode a Hydra record field as a Rust struct field
-term encodeStructField = λcx, g, ft.
-  let fname := model.Name/ (model.FieldType/name ft) in
-  let ftyp := model.FieldType/type ft in
-  eithers.bind
-    (encodeType cx g ftyp)
-    (λsftyp. right syntax.StructField{
-        name = convertCaseCamelToLowerSnake
-            (sanitizeWithUnderscores
-              rustReservedWords
-              fname),
+term encodeStructField = λcx, g, boxed, tname, ft.
+  let fname := model.FieldType/name ft
+  in eithers.map
+    (λsftyp. syntax.StructField{
+        name = rustFieldName (model.Name/ fname),
         type = sftyp,
         public = true})
+    (encodeFieldType cx g boxed tname fname (model.FieldType/type ft))
 
-## Encode a Hydra term as a Rust expression
-term encodeTerm = λcx, g, `term`. case model.Term `term` {
-    annotated at = encodeTerm cx g (model.AnnotatedTerm/body at),
-    application app = eithers.bind
-        (encodeTerm cx g (model.Application/function app))
-        (λfun. eithers.bind
-            (encodeTerm cx g (model.Application/argument app))
-            (λarg. right (rustCall fun [arg]))),
-    either e = eithers.either
-        (λl. eithers.bind
-            (encodeTerm cx g l)
-            (λsl. right (rustCall (rustExprPath "Left") [sl])))
-        (λr. eithers.bind
-            (encodeTerm cx g r)
-            (λsr. right (rustCall (rustExprPath "Right") [sr])))
-        e,
-    lambda lam = let param := convertCaseCamelToLowerSnake
-          (model.Name/ (model.Lambda/parameter lam))
-      in eithers.bind
-        (encodeTerm cx g (model.Lambda/body lam))
-        (λbody. right (rustClosure [param] body)),
-    project proj = encodeProjectionElim cx g proj none,
-    cases cs = encodeUnionElim cx g cs none,
-    unwrap name = encodeUnwrapElim cx g name none,
-    let lt = let bindings := model.Let/bindings lt in
-      let body := model.Let/body lt in
-      eithers.bind
-        (eithers.mapList
-          (λb.
-            let bname := convertCaseCamelToLowerSnake
-                (model.Name/ (model.Binding/name b))
-            in eithers.bind
-              (encodeTerm cx g (model.Binding/term b))
-              (λbval. right (rustLetStmt bname bval)))
-          bindings)
-        (λstmts. eithers.bind
-            (encodeTerm cx g body)
-            (λbodyExpr. right (rustBlock stmts bodyExpr))),
-    list els = eithers.bind
-        (eithers.mapList (encodeTerm cx g) els)
-        (λsels. right (rustCall
-            (rustExprPath "Vec::from")
-            [syntax.Expression{array = syntax.ArrayExpr{elements = sels}}])),
+## Encode a Hydra term as a Rust expression for an owned value
+term encodeTerm = λcx, g, boxed, `term`.
+  let targs := typeArguments `term` in
+  let encodeAll := eithers.mapList (encodeTerm cx g boxed) in
+  let rtCall := λname, sargs. eithers.map (λstargs. rustCall (rustRtPath name stargs) sargs) (eithers.mapList (encodeType cx g) targs) in
+  let array := λes. [syntax.Expression{array = syntax.ArrayExpr{elements = es}}] in
+  let eta := λdomain. encodeLambda
+        cx
+        g
+        boxed
+        model.Lambda{
+          parameter = model.Name{"v"},
+          domain = domain,
+          body = applyTerm `term` [model.Term{variable = model.Name{"v"}}]} in
+  let copyPlace := λisBoxed. eithers.map
+        (λplace. ifElse isBoxed (rustUnbox place) (rustClone place))
+        (encodePlace cx g boxed `term`) in
+  case model.Term (deannotateAndDetypeTerm `term`) {
+    application _ = let spine := applicationSpine `term` in
+      let onTerm := encodeApplication cx g boxed (first spine) (second spine) in
+      ifElse
+        (equal (lists.length (second spine)) 1:int32)
+        (case model.Term (deannotateAndDetypeTerm (first spine)) {
+          project proj = copyPlace (sets.member (fieldKey (model.Projection/typeName proj) (model.Projection/fieldName proj)) boxed),
+          unwrap tname = copyPlace (sets.member (fieldKey tname wrappedField) boxed),
+          _ = onTerm})
+        onTerm,
+    either e =
+      let side := λname, body. eithers.bind
+            (encodeTerm cx g boxed body)
+            (λsbody. eithers.map
+                (λstargs. rustCall
+                    syntax.Expression{
+                      path = syntax.ExprPath{
+                        global = false,
+                        segments = [rustSegment "hydra_rt" [], rustSegment "Either" stargs, rustSegment name []]}}
+                    [sbody])
+                (eithers.mapList (encodeType cx g) targs)) in
+      eithers.either (side "Left") (side "Right") e,
+    lambda lam = encodeLambda cx g boxed lam,
+    project proj = eta (eliminatorDomain g (model.Projection/typeName proj) targs),
+    cases cs = eta (eliminatorDomain g (model.CaseStatement/typeName cs) targs),
+    unwrap tname = eta (eliminatorDomain g tname targs),
+    let lt = encodeLet cx g boxed lt,
+    list els = eithers.bind (encodeAll els) (λes. rtCall "list" (array es)),
     literal lit = encodeLiteral lit,
     map m = eithers.bind
         (eithers.mapList
-          (λentry. eithers.bind
-              (encodeTerm cx g (first entry))
-              (λk. eithers.bind
-                  (encodeTerm cx g (second entry))
-                  (λv. right syntax.Expression{tuple = [k, v]})))
+          (λentry. eithers.map
+              (λes. syntax.Expression{tuple = es})
+              (encodeAll [first entry, second entry]))
           (maps.toList m))
-        (λpairs. right (rustCall
-            (rustExprPath "BTreeMap::from")
-            [syntax.Expression{array = syntax.ArrayExpr{elements = pairs}}])),
+        (λes. rtCall "map" (array es)),
     optional mt = optionals.match
         mt
-        (right (rustExprPath "None"))
-        (λval. eithers.bind
-            (encodeTerm cx g val)
-            (λsval. right (rustCall (rustExprPath "Some") [sval]))),
-    pair p = eithers.bind
-        (encodeTerm cx g (first p))
-        (λf. eithers.bind
-            (encodeTerm cx g (second p))
-            (λs. right syntax.Expression{tuple = [f, s]})),
-    record rec = let rname := model.Record/typeName rec in
-      let fields := model.Record/fields rec in
-      eithers.bind
-        (eithers.mapList
-          (λf.
-            let fname := convertCaseCamelToLowerSnake
-                (model.Name/ (model.Field/name f))
-            in eithers.bind
-              (encodeTerm cx g (model.Field/term f))
-              (λfval. right syntax.FieldValue{
-                  name = fname,
-                  value = given fval}))
-          fields)
-        (λsfields. right syntax.Expression{
+        (eithers.map
+          (λstargs. rustExprPathWith [] "None" stargs)
+          (eithers.mapList (encodeType cx g) targs))
+        (λval. eithers.map (λsval. rustCall (rustExprPath "Some") [sval]) (encodeTerm cx g boxed val)),
+    pair p = eithers.map
+        (λes. syntax.Expression{tuple = es})
+        (encodeAll [first p, second p]),
+    record rec = let rname := model.Record/typeName rec
+      in eithers.map
+        (λsfields. syntax.Expression{
             struct = syntax.StructExpr{
               path = syntax.ExprPath{
                 global = false,
-                segments = [syntax.PathSegment{name = capitalize (localNameOf rname), arguments = syntax.GenericArguments{`none`}}]},
-              fields = sfields}}),
-    set s = eithers.bind
-        (eithers.mapList (encodeTerm cx g) (sets.toList s))
-        (λsels. right (rustCall
-            (rustExprPath "BTreeSet::from")
-            [syntax.Expression{array = syntax.ArrayExpr{elements = sels}}])),
-    inject inj = let tname := capitalize (localNameOf (model.Injection/typeName inj)) in
-      let field := model.Injection/field inj in
-      let fname := capitalize (model.Name/ (model.Field/name field)) in
-      let fterm := model.Field/term field in
-      let dterm := deannotateTerm fterm in
-      let isUnit := case model.Term dterm {
-          unit _ = true,
-          record rt = lists.isEmpty (model.Record/fields rt),
-          _ = false} in
-      ifElse
-        isUnit
-        (right (rustExprPath
-          (strings.concat2 (strings.concat2 tname "::") fname)))
-        (eithers.bind
-          (encodeTerm cx g fterm)
-          (λsval. right (rustCall
-              (rustExprPath
-                (strings.concat2 (strings.concat2 tname "::") fname))
-              [sval]))),
+                segments = lists.concat2
+                    (lists.map (λs. rustSegment s []) (rustModulePath rname))
+                    [rustSegment (rustTypeName rname) []]},
+              fields = lists.concat2
+                sfields
+                (lists.map
+                  (λe. syntax.FieldValue{name = "phantom_", value = given e})
+                  (rustPhantoms g rname))}})
+        (eithers.mapList
+          (λf. eithers.map
+              (λfval. syntax.FieldValue{
+                  name = rustFieldName (model.Name/ (model.Field/name f)),
+                  value = given (rustStore boxed rname (model.Field/name f) fval)})
+              (encodeTerm cx g boxed (model.Field/term f)))
+          (model.Record/fields rec)),
+    set s = eithers.bind (encodeAll (sets.toList s)) (λes. rtCall "set" (array es)),
+    inject inj = let tname := model.Injection/typeName inj in
+      let fname := model.Field/name (model.Injection/field inj) in
+      let variant := syntax.Expression{path = rustVariantPath tname fname} in
+      eithers.bind
+        (requireVariantType g tname fname)
+        (λvtyp. ifElse
+            (isUnitVariantType vtyp)
+            (right variant)
+            (eithers.map
+              (λsval. rustCall variant [rustStore boxed tname fname sval])
+              (encodeTerm cx g boxed (model.Field/term (model.Injection/field inj))))),
     unit _ = right syntax.Expression{tuple = []},
-    variable name = right (rustExprPath
-        (convertCaseCamelToLowerSnake
-          (sanitizeWithUnderscores rustReservedWords (model.Name/ name)))),
-    wrap wt = let tname := capitalize (localNameOf (model.WrappedTerm/typeName wt))
-      in eithers.bind
-        (encodeTerm cx g (model.WrappedTerm/body wt))
-        (λinner. right (rustCall (rustExprPath tname) [inner])),
+    variable name = optionals.match
+        (globalTypeScheme g name)
+        (ifElse
+          (isLocalName name)
+          (copyPlace false)
+          (left Error{other = OtherError{strings.concat2 "unknown definition: " (model.Name/ name)}}))
+        (λts. encodeReference cx g boxed name ts targs []),
+    wrap wt = let tname := model.WrappedTerm/typeName wt
+      in eithers.map
+        (λsbody. rustCall
+            (rustConstructorPath tname)
+            (lists.cons (rustStore boxed tname wrappedField sbody) (rustPhantoms g tname)))
+        (encodeTerm cx g boxed (model.WrappedTerm/body wt)),
     _ = left Error{other = OtherError{"unexpected term variant"}}}
 
-## Encode a Hydra term definition as a Rust function item
-term encodeTermDefinition = λcx, g, tdef.
+## Encode a Hydra term definition as a Rust function item. The signature gives the type parameters and the number of parameters.
+term encodeTermDefinition = λcx, g, boxed, tdef.
   let name := TermDefinition/name tdef in
-  let `term` := TermDefinition/body tdef in
-  let lname := convertCaseCamelToLowerSnake (localNameOf name) in
-  let typ := optionals.match
-      (optionals.map
-        termSignatureToTypeScheme
-        (TermDefinition/signature tdef))
-      model.Type{variable = model.Name{"hydra.core.model.Unit"}}
-      model.TypeScheme/body in
-  eithers.bind
-    (encodeTerm cx g `term`)
-    (λbody. eithers.bind
-        (encodeType cx g typ)
-        (λretType. right syntax.ItemWithComments{
-            visibility = syntax.Visibility{
-              public},
-            item = syntax.Item{
-              fn = syntax.FnDef{
-                name = lname,
-                generics = [],
-                params = [],
-                returnType = given retType,
-                body = syntax.Block{
-                  statements = [],
-                  expression = given body},
-                public = true,
-                async = false,
-                const = false,
-                unsafe = false}}}))
+  optionals.match
+    (TermDefinition/signature tdef)
+    (left Error{other = OtherError{strings.concat2 "term definition without a signature: " (model.Name/ name)}})
+    (λsig.
+      let ts := termSignatureToTypeScheme sig in
+      let parts := functionParts sets.empty (model.TypeScheme/body ts) (TermDefinition/body tdef) in
+      let params := first parts in
+      let result := first (second parts) in
+      let body := second (second parts) in
+      let g2 := lists.foldl
+          (λacc, p. extendGraphForLambda
+              acc
+              model.Lambda{
+                parameter = first p,
+                domain = given (second p),
+                body = body})
+          g
+          params in
+      eithers.bind
+        (eithers.mapList
+          (λp. eithers.map
+              (λstyp. syntax.FnParam{pattern = rustIdentPattern (rustLocalName (first p)), type = styp})
+              (encodeType cx g (second p)))
+          params)
+        (λsparams. eithers.bind
+            (encodeType cx g result)
+            (λsresult. eithers.map
+                (λsbody. syntax.ItemWithComments{
+                    visibility = syntax.Visibility{
+                      public},
+                    item = syntax.Item{
+                      fn = syntax.FnDef{
+                        name = rustFieldName (localNameOf name),
+                        generics = lists.map (rustTypeParameter (model.TypeScheme/constraints ts)) (model.TypeScheme/variables ts),
+                        params = sparams,
+                        returnType = given sresult,
+                        body = syntax.Block{
+                          statements = [],
+                          expression = given sbody},
+                        public = true,
+                        async = false,
+                        const = false,
+                        unsafe = false}}})
+                (encodeTerm cx g2 boxed body))))
 
 ## Encode a Hydra type as a Rust syntax type
 term encodeType = λcx, g, t.
   let typ := deannotateType t
   in case model.Type typ {
     annotated at = encodeType cx g (model.AnnotatedType/body at),
-    application at = encodeType cx g (model.ApplicationType/function at),
-    effect _ = left Error{other = OtherError{"unsupported type: effect"}},
+    application at = let spine := splitTypeApplication typ [] in
+      case model.Type (first spine) {
+        variable name = encodeTypeReference cx g name (second spine),
+        _ = left Error{other = OtherError{"unsupported type application"}}},
+    effect inner = eithers.map (λenc. rustRtType "Effect" [enc]) (encodeType cx g inner),
     unit _ = right rustUnit,
     void _ = right rustUnit,
     literal lt = encodeLiteralType lt,
-    list inner = eithers.map (λenc. rustApply1 "Vec" enc) (encodeType cx g inner),
-    set inner = eithers.map (λenc. rustApply1 "BTreeSet" enc) (encodeType cx g inner),
+    list inner = eithers.map (λenc. rustRtType "List" [enc]) (encodeType cx g inner),
+    set inner = eithers.map (λenc. rustRtType "Set" [enc]) (encodeType cx g inner),
     map mt = eithers.bind
         (encodeType cx g (model.MapType/keys mt))
         (λkt. eithers.bind
             (encodeType cx g (model.MapType/values mt))
-            (λvt. right (rustApply2 "BTreeMap" kt vt))),
+            (λvt. right (rustRtType "Map" [kt, vt]))),
     optional inner = eithers.map (λenc. rustApply1 "Option" enc) (encodeType cx g inner),
     either et = eithers.bind
         (encodeType cx g (model.EitherType/left et))
         (λlt. eithers.bind
             (encodeType cx g (model.EitherType/right et))
-            (λrt. right (rustApply2 "Either" lt rt))),
+            (λrt. right (rustRtType "Either" [lt, rt]))),
     pair pt = eithers.bind
         (encodeType cx g (model.PairType/first pt))
         (λft. eithers.bind
@@ -351,172 +610,260 @@ term encodeType = λcx, g, t.
         (encodeType cx g (model.FunctionType/domain ft))
         (λdom. eithers.bind
             (encodeType cx g (model.FunctionType/codomain ft))
-            (λcod. right (rustApply1
-                "Box"
-                syntax.Type{
-                  dynTrait = [
-                    syntax.TypeParamBound{
-                      trait = syntax.PathType{
-                        global = false,
-                        segments = [
-                          syntax.PathSegment{
-                            name = "Fn",
-                            arguments = syntax.GenericArguments{
-                              parenthesized = syntax.ParenthesizedArgs{
-                                inputs = [dom],
-                                output = given cod}}}]}}]}))),
+            (λcod. right (rustRtType "Fun" [dom, cod]))),
     record _ = left Error{other = OtherError{"unexpected anonymous record type"}},
     union _ = left Error{other = OtherError{"unexpected anonymous union type"}},
     wrap _ = left Error{other = OtherError{"unexpected anonymous wrap type"}},
-    variable name = right (rustPath (capitalize (model.Name/ name))),
+    variable name = encodeTypeReference cx g name [],
     forall fa = encodeType cx g (model.ForallType/body fa)}
 
 ## Encode a Hydra type definition as a Rust item
-term encodeTypeDefinition = λcx, g, tdef.
+term encodeTypeDefinition = λcx, g, boxed, tdef.
   let name := TypeDefinition/name tdef in
   let typ := model.TypeScheme/body (TypeDefinition/body tdef) in
-  let lname := capitalize (localNameOf name) in
-  let freeVars := lists.filter
-      (λv. equal
-          (lists.length (strings.splitOn "." (model.Name/ v)))
-          1:int32)
-      (sets.toList (freeVariablesInType typ)) in
-  let generics := lists.map
-      (λv. syntax.GenericParam{
-          name = capitalize (model.Name/ v),
-          bounds = []})
-      freeVars in
-  let dtyp := deannotateType typ in
+  let lname := rustTypeName name in
+  let split := splitForalls typ in
+  let params := lists.concat2
+      (model.TypeScheme/variables (TypeDefinition/body tdef))
+      (first split) in
+  let dtyp := second split in
+  let generics := lists.map (rustTypeParameter maps.empty) params in
+  let aliasGenerics := lists.map
+      (λv. syntax.GenericParam{name = capitalize (model.Name/ v), bounds = []})
+      params in
+  let unused := phantomParameters (TypeDefinition/body tdef) in
+  let phantoms := ifElse
+      (lists.isEmpty unused)
+      []
+      [phantomType unused] in
+  let alias := λstyp. syntax.Item{
+        typeAlias = syntax.TypeAlias{
+          name = lname,
+          generics = aliasGenerics,
+          type = styp,
+          public = true}} in
   eithers.bind
-    (case model.Type dtyp {
+    (ifElse (sets.member name runtimeTypes) (right (alias (rustRtType lname []))) (case model.Type dtyp {
       record rt = eithers.bind
-          (eithers.mapList (encodeStructField cx g) rt)
+          (eithers.mapList (encodeStructField cx g boxed name) rt)
           (λsfields. right syntax.Item{
               struct = syntax.StructDef{
                 name = lname,
                 generics = generics,
                 body = syntax.StructBody{
-                  named = sfields},
+                  named = lists.concat2
+                    sfields
+                    (lists.map
+                      (λp. syntax.StructField{name = "phantom_", type = p, public = true})
+                      phantoms)},
                 derives = standardDerives,
                 public = true}}),
       union rt = eithers.bind
-          (eithers.mapList (encodeEnumVariant cx g) rt)
+          (eithers.mapList (encodeEnumVariant cx g boxed name) rt)
           (λvariants. right syntax.Item{
               enum = syntax.EnumDef{
                 name = lname,
                 generics = generics,
-                variants = variants,
+                variants = lists.concat2
+                  variants
+                  (lists.map
+                    (λp. syntax.EnumVariant{
+                        name = "Phantom_",
+                        body = syntax.EnumVariantBody{
+                          tuple = [rustGenericType ["std", "convert"] "Infallible" [], p]}})
+                    phantoms),
                 derives = standardDerives,
                 public = true}}),
       wrap wt = eithers.bind
-          (encodeType cx g wt)
+          (encodeFieldType cx g boxed name wrappedField wt)
           (λstyp. right syntax.Item{
               struct = syntax.StructDef{
                 name = lname,
                 generics = generics,
                 body = syntax.StructBody{
-                  tuple = [syntax.TupleField{type = styp, public = true}]},
+                  tuple = lists.map
+                    (λf. syntax.TupleField{type = f, public = true})
+                    (lists.cons styp phantoms)},
                 derives = standardDerives,
                 public = true}}),
-      _ = eithers.bind
-          (encodeType cx g typ)
-          (λstyp. right syntax.Item{
-              typeAlias = syntax.TypeAlias{
-                name = lname,
-                generics = generics,
-                type = styp,
-                public = true}})})
+      _ = eithers.map alias (encodeType cx g dtyp)}))
     (λitem. right syntax.ItemWithComments{
-        visibility = syntax.Visibility{public},
+        visibility = syntax.Visibility{private},
         item = item})
 
-## Encode a Hydra case statement (union elimination) as a Rust expression. Takes an optional argument for applied case statements.
-term encodeUnionElim = λcx, g, cs, marg.
-  let tname := capitalize (localNameOf (model.CaseStatement/typeName cs)) in
-  let caseFields := model.CaseStatement/cases cs in
-  let defCase := model.CaseStatement/default cs in
-  eithers.bind
-    (eithers.mapList
-      (λcf.
-        let cfname := capitalize (model.Name/ (model.CaseAlternative/name cf)) in
-        let cfterm := model.CaseAlternative/handler cf in
-        eithers.bind
-          (encodeTerm
-            cx
-            g
+## Encode a reference to a named type, with its type arguments
+term encodeTypeReference = λcx, g, name, args. eithers.map
+    (λsargs. rustTypePath name sargs)
+    (eithers.mapList (encodeType cx g) args)
+
+## A partial application of a definition or primitive, as nested lambdas around a full one. Arguments which take work are bound first, so that they are evaluated once and not at each call.
+term etaExpand = λname, ts, targs, args.
+  let vars := model.TypeScheme/variables ts in
+  let known := equal (lists.length targs) (lists.length vars) in
+  let subst := TypeSubst{maps.fromList (lists.zip vars targs)} in
+  let doms := lists.drop
+      (lists.length args)
+      (lists.take
+        (typeSchemeArity ts)
+        (uncurryType (model.TypeScheme/body ts))) in
+  let `fun` := applyTypes model.Term{variable = name} targs in
+  let free := sets.unions (lists.map freeVariablesInTerm args) in
+  let bound := lists.foldl
+      (λacc, arg. ifElse
+          (isCheapTerm arg)
+          (first acc, lists.concat2 (second acc) [arg])
+          (let v := freshNameAvoiding
+              model.Name{"arg"}
+              (sets.union free (sets.fromList (lists.map model.Binding/name (first acc))))
+          in (lists.concat2 (first acc) [model.Binding{name = v, term = arg}], lists.concat2 (second acc) [model.Term{variable = v}])))
+      ([], [])
+      args in
+  let params := lists.foldl
+      (λacc, dom. lists.concat2
+          acc
+          [(freshNameAvoiding model.Name{"x"} (sets.union free (sets.fromList (lists.map first acc))), dom)])
+      []
+      doms in
+  let body := lists.foldl
+      (λacc, p. model.Term{
+          lambda = model.Lambda{
+            parameter = first p,
+            domain = ifElse known (given (substInType subst (second p))) none,
+            body = acc}})
+      (applyTerm
+        `fun`
+        (lists.concat2
+          (second bound)
+          (lists.map (λp. model.Term{variable = first p}) params)))
+      (lists.reverse params) in
+  ifElse
+    (lists.isEmpty (first bound))
+    body
+    model.Term{let = model.Let{bindings = first bound, body = body}}
+
+## A key for a field of a type, or for the body of a wrapped type, see 'wrappedField'
+term fieldKey = λtname, fname. model.Name{strings.concat [model.Name/ tname, ".", model.Name/ fname]}
+
+## The parameters of a definition with their types, its result type and its body. The type decides how many parameters there are; a term with fewer lambdas is applied to the missing ones.
+term functionParts = λused, typ, `term`. case model.Type (deannotateType typ) {
+    function ft = let dterm := deannotateAndDetypeTerm `term` in
+      let withParameter := λparam, body.
+          let rest := functionParts
+              (sets.insert param used)
+              (model.FunctionType/codomain ft)
+              body in
+          (lists.cons (param, model.FunctionType/domain ft) (first rest), second rest) in
+      case model.Term dterm {
+        lambda lam = withParameter (model.Lambda/parameter lam) (model.Lambda/body lam),
+        _ = let param := freshNameAvoiding
+              model.Name{"x"}
+              (sets.union used (freeVariablesInTerm dterm)) in
+          withParameter
+            param
             model.Term{
               application = model.Application{
-                function = cfterm,
-                argument = model.Term{
-                  variable = model.Name{"v"}}}})
-          (λarmBody. right syntax.MatchArm{
-              pattern = syntax.Pattern{
-                tupleStruct = syntax.TupleStructPattern{
-                  path = syntax.ExprPath{
-                    global = false,
-                    segments = [
-                      syntax.PathSegment{
-                        name = strings.concat2 (strings.concat2 tname "::") cfname,
-                        arguments = syntax.GenericArguments{`none`}}]},
-                  elements = [syntax.Pattern{identifier = syntax.IdentifierPattern{name = "v", mutable = false}}]}},
-              body = armBody}))
-      caseFields)
-    (λarms. eithers.bind
-        (optionals.match
-          defCase
-          (right arms)
-          (λdt. eithers.bind
-              (encodeTerm
-                cx
-                g
-                model.Term{
-                  application = model.Application{
-                    function = dt,
-                    argument = model.Term{
-                      variable = model.Name{"v"}}}})
-              (λdefBody. right (lists.concat2
-                  arms
-                  [syntax.MatchArm{pattern = syntax.Pattern{wildcard}, body = defBody}]))))
-        (λallArms. optionals.match
-            marg
-            (right (rustClosure
-              ["v"]
-              syntax.Expression{
-                match = syntax.MatchExpr{
-                  scrutinee = rustExprPath "v",
-                  arms = allArms}}))
-            (λarg. eithers.bind
-                (encodeTerm cx g arg)
-                (λsarg. right syntax.Expression{
-                    match = syntax.MatchExpr{
-                      scrutinee = sarg,
-                      arms = allArms}}))))
+                function = `term`,
+                argument = model.Term{variable = param}}}},
+    _ = ([], (typ, `term`))}
 
-## Encode a Hydra wrap elimination (unwrap) as a Rust expression. Takes an optional argument for applied unwraps.
-term encodeUnwrapElim = λcx, g, name, marg. optionals.match
-    marg
-    (right (rustClosure
-      ["v"]
-      syntax.Expression{
-        tupleIndex = syntax.TupleIndexExpr{
-          tuple = rustExprPath "v",
-          index = 0:int32}}))
-    (λarg. eithers.bind
-        (encodeTerm cx g arg)
-        (λsarg. right syntax.Expression{
-            tupleIndex = syntax.TupleIndexExpr{
-              tuple = sarg,
-              index = 0:int32}}))
+## The type scheme of a term definition or primitive, or none for a local name
+term globalTypeScheme = λg, name. ifElse
+    (isLocalName name)
+    none
+    (optionals.match
+      (maps.lookup name (Graph/primitives g))
+      (maps.lookup name (Graph/boundTypes g))
+      (λprim. given (termSignatureToTypeScheme
+          (PrimitiveDefinition/signature (Primitive/definition prim)))))
+
+## Lift the local bindings which cannot be Rust locals out of a term definition, as definitions of their own: a closure cannot call itself, directly or through others, and a local cannot be polymorphic. What such a binding captures becomes a parameter.
+term hoistTermDefinition = λg, tdef.
+  let toBinding := λname. model.Binding{
+        name = name,
+        term = unshadowVariables (TermDefinition/body tdef),
+        typeScheme = optionals.map termSignatureToTypeScheme (TermDefinition/signature tdef)} in
+  let parent := model.Name{strings.concat2 (model.Name/ (TermDefinition/name tdef)) "Local"} in
+  let hoisted := model.Let/bindings (hoistLetBindingsWithPredicate
+      (λ_. true)
+      (λg2, b. or
+          (bindingIsPolymorphic b)
+          (sets.member (model.Binding/name b) (reachableLocals g2 sets.empty (model.Binding/term b))))
+      g
+      model.Let{bindings = [toBinding parent], body = model.Term{`unit`}}) in
+  lists.map
+    (λb. ifElse
+        (equal (model.Binding/name b) parent)
+        TermDefinition{
+          name = TermDefinition/name tdef,
+          metadata = TermDefinition/metadata tdef,
+          signature = TermDefinition/signature tdef,
+          body = model.Binding/term b}
+        TermDefinition{
+          name = model.Binding/name b,
+          metadata = none,
+          signature = optionals.map typeSchemeToTermSignature (model.Binding/typeScheme b),
+          body = model.Binding/term b})
+    hoisted
+
+## Whether evaluating a term does no work worth deferring or sharing: a variable, a lambda, or a trivial term
+term isCheapTerm = λ`term`. case model.Term (deannotateAndDetypeTerm `term`) {
+    lambda _ = true,
+    list els = lists.isEmpty els,
+    variable _ = true,
+    _ = isTrivialTerm `term`}
+
+## Whether a name is local to a definition, i.e. a lambda parameter or a let binding, rather than qualified by a module
+term isLocalName = λname. optionals.isNone (moduleNameOf name)
+
+## Whether a union variant carries no value. An empty record counts as unit.
+term isUnitVariantType = λt. case model.Type (deannotateType t) {unit _ = true, record rt = lists.isEmpty rt, _ = false}
+
+## Which parameters of a term definition or primitive are lazy. Only primitives have lazy parameters.
+term lazyParameters = λg, name, arity. optionals.match
+    (maps.lookup name (Graph/primitives g))
+    (lists.replicate arity false)
+    (λprim. lists.map
+        Parameter/isLazy
+        (TermSignature/parameters (PrimitiveDefinition/signature (Primitive/definition prim))))
+
+## The local names which occur free in a term, in order
+term localNamesIn = λ`term`. lists.filter isLocalName (sets.toList (freeVariablesInTerm `term`))
 
 ## Convert a Hydra module to a map of file paths to Rust source code strings
 term moduleToRust = λmod, defs, cx, g.
   let partitioned := partitionDefinitions defs in
   let typeDefs := first partitioned in
-  let termDefs := second partitioned in
+  let emptyG := Graph{
+    boundTerms = maps.empty,
+    boundTypes = maps.empty,
+    classConstraints = maps.empty,
+    lambdaVariables = sets.empty,
+    metadata = maps.empty,
+    primitives = maps.empty,
+    schemaTypes = Graph/schemaTypes g,
+    typeVariables = sets.empty} in
+  let termDefs := lists.concat (lists.map (hoistTermDefinition emptyG) (second partitioned)) in
+  let g2 := extendGraphWithBindings
+      (lists.map
+        (λtd. model.Binding{
+            name = TermDefinition/name td,
+            term = TermDefinition/body td,
+            typeScheme = optionals.map termSignatureToTypeScheme (TermDefinition/signature td)})
+        termDefs)
+      g in
+  let boxed := boxedFields
+      (maps.map
+        model.TypeScheme/body
+        (maps.union
+          (maps.fromList
+            (lists.map
+              (λtd. (TypeDefinition/name td, TypeDefinition/body td))
+              typeDefs))
+          (Graph/schemaTypes g))) in
   eithers.bind
-    (eithers.mapList (encodeTypeDefinition cx g) typeDefs)
+    (eithers.mapList (encodeTypeDefinition cx g boxed) typeDefs)
     (λtypeItems. eithers.bind
-        (eithers.mapList (encodeTermDefinition cx g) termDefs)
+        (eithers.mapList (encodeTermDefinition cx g2 boxed) termDefs)
         (λtermItems.
           let allItems := lists.concat2 typeItems termItems in
           let crate := syntax.Crate{items = allItems} in
@@ -526,6 +873,44 @@ term moduleToRust = λmod, defs, cx, g.
               FileExtension{"rs"}
               (Module/name mod) in
           right (maps.singleton filePath code)))
+
+## The type parameters of a type definition, whether they are in the scheme or in the type, which its body does not mention
+term phantomParameters = λts.
+  let split := splitForalls (model.TypeScheme/body ts) in
+  let used := freeVariablesInType (second split) in
+  lists.filter
+    (λv. not (sets.member v used))
+    (lists.concat2 (model.TypeScheme/variables ts) (first split))
+
+## The marker type for type parameters which occur nowhere in a definition
+term phantomType = λparams.
+  let types := lists.map (λv. rustPath (capitalize (model.Name/ v))) params in
+  rustGenericType ["std", "marker"] "PhantomData" (ifElse
+    (equal (lists.length types) 1:int32)
+    types
+    [syntax.Type{tuple = types}])
+
+## The local names which a term refers to, directly or through the let bindings in scope, in addition to those already seen
+term reachableLocals = λg, seen, `term`. lists.foldl
+    (λacc, name. ifElse
+        (sets.member name acc)
+        acc
+        (optionals.match
+          (maps.lookup name (Graph/boundTerms g))
+          (sets.insert name acc)
+          (reachableLocals g (sets.insert name acc))))
+    seen
+    (localNamesIn `term`)
+
+## The type of a union variant
+term requireVariantType = λg, tname, fname. optionals.match
+    (lists.find (λft. equal (model.FieldType/name ft) fname) (unionFields g tname))
+    (left Error{
+      other = OtherError{strings.concat ["unknown union variant: ", model.Name/ tname, ".", model.Name/ fname]}})
+    (λft. right (model.FieldType/type ft))
+
+## The kernel types which primitives mention, so that the runtime crate has to define them. Their generated names are aliases.
+term runtimeTypes = sets.fromList [model.Name{"hydra.core.util.Comparison"}]
 
 ## Apply a type constructor to one type argument (e.g., Vec<T>)
 term rustApply1 = λname, arg. syntax.Type{
@@ -538,35 +923,40 @@ term rustApply1 = λname, arg. syntax.Type{
             angleBracketed = syntax.AngleBracketedArgs{
               args = [syntax.GenericArg{type = arg}]}}}]}}
 
-## Apply a type constructor to two type arguments (e.g., BTreeMap<K, V>)
-term rustApply2 = λname, arg1, arg2. syntax.Type{
-    path = syntax.PathType{
-      global = false,
-      segments = [
-        syntax.PathSegment{
-          name = name,
-          arguments = syntax.GenericArguments{
-            angleBracketed = syntax.AngleBracketedArgs{
-              args = [syntax.GenericArg{type = arg1}, syntax.GenericArg{type = arg2}]}}}]}}
-
-## Block expression with statements and trailing expression
-term rustBlock = λstmts, expr. syntax.Expression{block = syntax.Block{statements = stmts, expression = given expr}}
+## A block expression. The statements of a block in final position join the enclosing one.
+term rustBlock = λstmts, expr.
+  let joined := case syntax.Expression expr {
+      block b = syntax.Block{
+        statements = lists.concat2 stmts (syntax.Block/statements b),
+        expression = syntax.Block/expression b},
+      _ = syntax.Block{statements = stmts, expression = given expr}} in
+  ifElse
+    (lists.isEmpty (syntax.Block/statements joined))
+    expr
+    (syntax.Expression{block = joined})
 
 ## Function call expression
 term rustCall = λfun, args. syntax.Expression{call = syntax.CallExpr{function = fun, args = args}}
 
+## Copy the given local names for a closure which takes them over. Copies share, so this costs little.
+term rustCapture = λnames, expr. rustBlock
+    (lists.map
+      (λn. rustLetStatement (rustLocalName n) none (rustClone (rustExprPath (rustLocalName n))))
+      names)
+    expr
+
+## The traits of the runtime crate which stand for those type classes which have operations of their own. Equality and ordering are part of the bound which all type parameters share.
+term rustClassTraits = maps.fromList
+    [(model.Name{"integral"}, "Integral"), (model.Name{"numeric"}, "Numeric")]
+
+## A copy of an expression
+term rustClone = λexpr. rustMethodCall expr "clone" []
+
 ## Closure expression: |params| body
-term rustClosure = λparams, body. syntax.Expression{
-    closure = syntax.ClosureExpr{
-      move = false,
-      params = lists.map
-          (λp. syntax.ClosureParam{
-              pattern = syntax.Pattern{
-                identifier = syntax.IdentifierPattern{
-                  name = p,
-                  mutable = false}}})
-          params,
-      body = body}}
+term rustClosure = λmove, params, body. syntax.Expression{closure = syntax.ClosureExpr{move = move, params = params, body = body}}
+
+## The path of a named type, used as a constructor
+term rustConstructorPath = λtname. rustExprPathWith (rustModulePath tname) (rustTypeName tname) []
 
 ## Variable reference as a path expression
 term rustExprPath = λname. syntax.Expression{
@@ -574,15 +964,97 @@ term rustExprPath = λname. syntax.Expression{
       global = false,
       segments = [syntax.PathSegment{name = name, arguments = syntax.GenericArguments{`none`}}]}}
 
-## Let statement: let name = expr;
-term rustLetStmt = λname, expr. syntax.Statement{
+## A path expression with generic arguments, if any, on its last segment
+term rustExprPathWith = λprefix, name, targs. syntax.Expression{
+    path = syntax.ExprPath{
+      global = false,
+      segments = lists.concat2 (lists.map (λs. rustSegment s []) prefix) [rustSegment name targs]}}
+
+## The name of a field, as a Rust identifier
+term rustFieldName = λname. rustIdent (convertCaseCamelToLowerSnake name)
+
+## A path type, with generic arguments, if any, on the last segment
+term rustGenericType = λprefix, name, args. syntax.Type{
+    path = syntax.PathType{
+      global = false,
+      segments = lists.concat2 (lists.map (λs. rustSegment s []) prefix) [rustSegment name args]}}
+
+## Make a name usable as a Rust identifier: keywords become raw identifiers, and the few which cannot be raw get an underscore
+term rustIdent = λname. ifElse
+    (sets.member name (sets.fromList ["Self", "_", "crate", "self", "super"]))
+    (strings.concat2 name "_")
+    (ifElse (sets.member name rustKeywords) (strings.concat2 "r#" name) name)
+
+## A pattern which binds one name
+term rustIdentPattern = λname. syntax.Pattern{identifier = syntax.IdentifierPattern{name = name, mutable = false}}
+
+## A conditional expression, given the condition and both branches
+term rustIf = λargs.
+  let toBlock := λexpr. case syntax.Expression expr {
+        block b = b,
+        _ = syntax.Block{statements = [], expression = given expr}} in
+  optionals.bind
+    (lists.at 0:int32 args)
+    (λcond. optionals.bind
+        (lists.at 1:int32 args)
+        (λthen. optionals.map
+            (λelse. syntax.Expression{
+                if = syntax.IfExpr{
+                  condition = syntax.IfCondition{bool = cond},
+                  thenBlock = toBlock then,
+                  elseBranch = given (case syntax.Expression else {
+                    if _ = else,
+                    _ = syntax.Expression{block = toBlock else}})}})
+            (lists.at 2:int32 args)))
+
+## The strict and reserved keywords of Rust
+term rustKeywords = sets.fromList
+    [
+      "Self", "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "crate", "do",
+      "dyn", "else", "enum", "extern", "false", "final", "fn", "for", "gen", "if", "impl", "in", "let", "loop",
+      "macro", "match", "mod", "move", "mut", "override", "priv", "pub", "ref", "return", "self", "static",
+      "struct", "super", "trait", "true", "try", "type", "typeof", "unsafe", "unsized", "use", "virtual",
+      "where", "while", "yield"]
+
+## Let statement: let name: type = expr;
+term rustLetStatement = λname, typ, expr. syntax.Statement{
     let = syntax.LetStatement{
-      pattern = syntax.Pattern{
-        identifier = syntax.IdentifierPattern{
-          name = name,
-          mutable = false}},
+      pattern = rustIdentPattern name,
       mutable = false,
+      type = typ,
       init = given expr}}
+
+## The name of a lambda parameter or let binding, as a Rust identifier. Hydra allows primes in such names, and Rust does not.
+term rustLocalName = λname. ifElse
+    (equal (model.Name/ name) "_")
+    "_"
+    (rustIdent (convertCaseCamelToLowerSnake (nonAlnumToUnderscores (model.Name/ name))))
+
+## Method call expression
+term rustMethodCall = λexpr, name, args. syntax.Expression{
+    methodCall = syntax.MethodCallExpr{
+      receiver = rustOperand expr,
+      method = name,
+      turbofish = [],
+      args = args}}
+
+## The Rust modules which contain a qualified name, from the crate root. The standard primitives are in the runtime crate.
+term rustModulePath = λname.
+  let parts := strings.splitOn "." (model.Name/ name) in
+  let modules := lists.reverse (lists.drop 1:int32 (lists.reverse parts)) in
+  ifElse
+    (equal (lists.take 3:int32 modules) ["hydra", "core", "lib"])
+    (lists.concat2 ["hydra_rt", "lib"] (lists.map rustFieldName (lists.drop 3:int32 modules)))
+    (lists.cons "crate" (lists.map rustFieldName modules))
+
+## An expression in parentheses, unless it can be the receiver of a method call or the subject of a match as it is
+term rustOperand = λexpr. case syntax.Expression expr {
+    call _ = expr,
+    fieldAccess _ = expr,
+    methodCall _ = expr,
+    path _ = expr,
+    tupleIndex _ = expr,
+    _ = syntax.Expression{paren = expr}}
 
 ## Construct a simple Rust path type (e.g., "String" -> String)
 term rustPath = λname. syntax.Type{
@@ -590,19 +1062,147 @@ term rustPath = λname. syntax.Type{
       global = false,
       segments = [syntax.PathSegment{name = name, arguments = syntax.GenericArguments{`none`}}]}}
 
-## Construct a Rust path type with multiple segments (e.g., ["num", "BigInt"] -> num::BigInt)
-term rustPathSegmented = λsegs. syntax.Type{
-    path = syntax.PathType{
-      global = false,
-      segments = lists.map
-          (λs. syntax.PathSegment{
-              name = s,
-              arguments = syntax.GenericArguments{
-                `none`}})
-          segs}}
+## The marker which a value of a type needs in addition to its fields if the type has phantom parameters
+term rustPhantoms = λg, tname.
+  let unused := optionals.match (maps.lookup tname (Graph/schemaTypes g)) [] phantomParameters in
+  ifElse (lists.isEmpty unused) [] [rustExprPathWith ["std", "marker"] "PhantomData" []]
+
+## A function or value from the hydra-rt runtime crate
+term rustRtPath = λname, targs. rustExprPathWith ["hydra_rt"] name targs
+
+## A type from the hydra-rt runtime crate. Generated type definitions name only these, never Box, Vec, BTreeMap or BTreeSet.
+term rustRtType = λname, args. rustGenericType ["hydra_rt"] name args
+
+## A path segment, with generic arguments, if any
+term rustSegment = λname, args. syntax.PathSegment{
+    name = name,
+    arguments = ifElse
+      (lists.isEmpty args)
+      (syntax.GenericArguments{`none`})
+      (syntax.GenericArguments{
+        angleBracketed = syntax.AngleBracketedArgs{
+          args = lists.map (λa. syntax.GenericArg{type = a}) args}})}
+
+## Store a value in a field, behind a pointer if the field has one
+term rustStore = λboxed, tname, fname, expr. ifElse
+    (sets.member (fieldKey tname fname) boxed)
+    (rustCall (rustExprPathWith ["hydra_rt", "P"] "new" []) [expr])
+    expr
+
+## A reference to a term definition or primitive, with its type arguments, if any
+term rustTermPath = λname, targs. rustExprPathWith (rustModulePath name) (rustFieldName (localNameOf name)) targs
+
+## The name of a type, as a Rust identifier
+term rustTypeName = λname. rustIdent (capitalize (localNameOf name))
+
+## The declaration of a type parameter, with a bound for each class which its constraints name, or else the one bound which all type parameters share
+term rustTypeParameter = λconstraints, v.
+  let traits := optionals.match
+      (maps.lookup v constraints)
+      []
+      (λvc. optionals.givens
+        (lists.map
+          (λc. case model.TypeClassConstraint c {simple name = maps.lookup name rustClassTraits})
+          (sets.toList (model.TypeVariableConstraints/classes vc)))) in
+  syntax.GenericParam{
+    name = capitalize (model.Name/ v),
+    bounds = lists.map
+      (λname. syntax.TypeParamBound{
+          trait = syntax.PathType{
+            global = false,
+            segments = [rustSegment "hydra_rt" [], rustSegment name []]}})
+      (ifElse (lists.isEmpty traits) ["Value"] traits)}
+
+## A reference to a type: a full path from the crate root for a qualified name, and otherwise a type parameter
+term rustTypePath = λname, args. ifElse
+    (isLocalName name)
+    (rustGenericType [] (capitalize (model.Name/ name)) args)
+    (rustGenericType (rustModulePath name) (rustTypeName name) args)
+
+## A copy of the value behind a pointer
+term rustUnbox = λexpr. rustClone syntax.Expression{dereference = expr}
 
 ## The Rust unit type ()
 term rustUnit = syntax.Type{`unit`}
 
+## The arm for the variants which a case statement leaves out. It has no value for them, so reaching this arm is an error.
+term rustUnreachableArm = λtname. syntax.MatchArm{
+    pattern = syntax.Pattern{wildcard},
+    body = syntax.Expression{
+      macro = syntax.MacroInvocation{
+        path = ["unreachable"],
+        delimiter = syntax.MacroDelimiter{paren},
+        tokens = rustStringLiteral (strings.concat2 "no case for this variant of " (model.Name/ tname))}}}
+
+## The path of a union variant
+term rustVariantPath = λtname, fname. syntax.ExprPath{
+    global = false,
+    segments = lists.concat2
+        (lists.map (λs. rustSegment s []) (rustModulePath tname))
+        [rustSegment (rustTypeName tname) [], rustSegment (rustIdent (capitalize (model.Name/ fname))) []]}
+
+## Let bindings in dependency order. A recursive binding cannot be a Rust local.
+term sortBindings = λbindings.
+  let byName := maps.fromList (lists.map (λb. (model.Binding/name b, b)) bindings) in
+  let components := topologicalSortComponents
+      (lists.map
+        (λb. (model.Binding/name b, sets.toList (freeVariablesInTerm (model.Binding/term b))))
+        bindings) in
+  let isRecursive := λn. optionals.match
+        (maps.lookup n byName)
+        false
+        (λb. sets.member n (freeVariablesInTerm (model.Binding/term b))) in
+  let recursive := lists.filter
+      (λcomp. or
+          (gt (lists.length comp) 1:int32)
+          (lists.foldl (λacc, n. or acc (isRecursive n)) false comp))
+      components in
+  ifElse
+    (lists.isEmpty recursive)
+    (right (optionals.givens
+      (lists.map
+        (λn. maps.lookup n byName)
+        (lists.concat components))))
+    (left Error{
+      other = OtherError{strings.concat2
+        "recursive let bindings: "
+        (strings.join ", " (lists.map model.Name/ (lists.concat recursive)))}})
+
+## The parameters bound by the leading foralls of a type, outermost first, and the type which they enclose
+term splitForalls = λt. case model.Type (deannotateType t) {
+    forall fa = let rest := splitForalls (model.ForallType/body fa) in
+      (lists.cons (model.ForallType/parameter fa) (first rest), second rest),
+    _ = ([], deannotateType t)}
+
+## The head of a type application, and its arguments in order, followed by any given ones
+term splitTypeApplication = λt, args. case model.Type (deannotateType t) {
+    application at = splitTypeApplication
+      (model.ApplicationType/function at)
+      (lists.cons (model.ApplicationType/argument at) args),
+    _ = (deannotateType t, args)}
+
 ## The standard set of derive macros applied to generated structs and enums
 term standardDerives = ["Clone", "Debug", "PartialEq", "Eq", "PartialOrd", "Ord"]
+
+## The type arguments applied to a term, outermost last
+term typeArguments = λ`term`. case model.Term (deannotateTerm `term`) {
+    typeApplication ta = lists.concat2
+        (typeArguments (model.TypeApplicationTerm/body ta))
+        [model.TypeApplicationTerm/type ta],
+    _ = []}
+
+## The number of type parameters of a type definition, whether they are in the scheme or in the type
+term typeParameterCount = λts. add
+    (lists.length (model.TypeScheme/variables ts))
+    (lists.length (first (splitForalls (model.TypeScheme/body ts))))
+
+## The variants of a union type, or none if the type is unknown or not a union
+term unionFields = λg, tname. optionals.match
+    (maps.lookup tname (Graph/schemaTypes g))
+    []
+    (λts. case model.Type (second (splitForalls (model.TypeScheme/body ts))) {
+        union fields = fields,
+        _ = []})
+
+## The name under which the body of a wrapped type appears in a 'fieldKey'
+term wrappedField = model.Name{"0"}

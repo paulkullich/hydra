@@ -42,13 +42,13 @@ from pathlib import Path
 # which cells a given run exercised.
 LANGUAGES = [
     "haskell", "java", "python", "scala", "typescript",
-    "clojure", "common-lisp", "scheme", "emacs-lisp",
+    "clojure", "common-lisp", "scheme", "emacs-lisp", "rust",
 ]
 
 DISPLAY_NAME = {
     "haskell": "Haskell", "java": "Java", "python": "Python", "scala": "Scala",
     "typescript": "TypeScript", "clojure": "Clojure", "common-lisp": "Common Lisp",
-    "scheme": "Scheme", "emacs-lisp": "Emacs Lisp",
+    "scheme": "Scheme", "emacs-lisp": "Emacs Lisp", "rust": "Rust",
 }
 
 DATA_BEGIN = "<!-- BOOTSTRAP-MATRIX-DATA"

@@ -3,15 +3,17 @@
 The Hydra Rust coder.
 
 `packages/hydra-rust/` contains the **coder**: the Hydra modules that
-translate kernel modules to Rust source. There is no runtime head yet —
-Rust is a generation target only, and this package has not yet been wired
-into the sync matrix as a first-class target (see issue #382).
+translate kernel modules to Rust source. The [Rust host](../../heads/rust)
+includes a Python-to-Rust bootstrap check for the kernel and shared tests.
+Run `bin/sync-rust.sh` from the repository root as described in the host README.
+The handwritten primitive implementations live in [hydra-rt](../../overlay/rust/hydra-rt).
 
 ## Layout
 
 ```
 packages/hydra-rust/      # this package — DSL sources for the Rust coder
-  src/main/haskell/Hydra/Sources/Rust/
+  src/main/hydra/hydra/rust/   # Hydra sources used by the Rust bootstrap
+  src/main/haskell/Hydra/Sources/Rust/   # DSL for the Haskell package pipeline
     Coder.hs       # translation from Hydra modules to Rust source
     Language.hs    # Rust language constraints (supported features)
     Operators.hs   # Rust operator model

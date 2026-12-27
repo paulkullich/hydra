@@ -85,7 +85,6 @@ import qualified Hydra.Rust.Syntax as R
 import qualified Hydra.Sources.Rust.Syntax as RustSyntax
 import qualified Hydra.Sources.Rust.Operators as RustOperators
 
-
 define :: String -> TypedTerm a -> TypedTermDefinition a
 define = definitionInModule module_
 
@@ -122,6 +121,7 @@ module_ = Module {
       toDefinition enumDefToExpr,
       toDefinition enumVariantBodyToExpr,
       toDefinition enumVariantToExpr,
+      toDefinition exprPathSegmentToExpr,
       toDefinition exprPathToExpr,
       toDefinition expressionToExpr,
       toDefinition fieldAccessExprToExpr,
@@ -153,6 +153,7 @@ module_ = Module {
       toDefinition methodCallExprToExpr,
       toDefinition methodParamToExpr,
       toDefinition modDefToExpr,
+      toDefinition namedWithGenericsToExpr,
       toDefinition pathSegmentToExpr,
       toDefinition patternToExpr,
       toDefinition rangeExprToExpr,
@@ -160,6 +161,7 @@ module_ = Module {
       toDefinition refExprToExpr,
       toDefinition refPatternToExpr,
       toDefinition referenceTypeToExpr,
+      toDefinition rustStringLiteral,
       toDefinition statementToExpr,
       toDefinition staticDefToExpr,
       toDefinition structBodyToExpr,
@@ -174,6 +176,7 @@ module_ = Module {
       toDefinition traitItemToExpr,
       toDefinition traitMethodToExpr,
       toDefinition traitTypeToExpr,
+      toDefinition tupleFieldToExpr,
       toDefinition tupleIndexExprToExpr,
       toDefinition tupleStructPatternToExpr,
       toDefinition typeAliasToExpr,
@@ -267,16 +270,26 @@ binaryOpToExpr = define "binaryOpToExpr" $
       R._BinaryOp_gt>>: constant $ string ">",
       R._BinaryOp_ge>>: constant $ string ">="])
 
+-- | Serialize a block. Statements end in a semicolon and are separated by newlines.
 blockToExpr :: TypedTermDefinition (R.Block -> Expr)
 blockToExpr = define "blockToExpr" $
-  doc "Serialize a block" $
-  lambda "b" $ lets [
-    "stmts">: project R._Block R._Block_statements @@ var "b",
-    "expr">: project R._Block R._Block_expression @@ var "b",
-    "stmtExprs">: Lists.map (asTerm statementToExpr) (var "stmts"),
-    "exprPart">: Optionals.match (var "expr") (list ([] :: [TypedTerm Expr])) (lambda "e" $ list [expressionToExpr @@ var "e"]),
-    "allParts">: Lists.concat2 (var "stmtExprs") (var "exprPart")] $
-    Serialization.curlyBracesList @@ nothing @@ Serialization.halfBlockStyle @@ var "allParts"
+  doc "Serialize a block. Statements end in a semicolon and are separated by newlines." $
+  lambda "b" $
+    lets [
+      "stmts">: project R._Block R._Block_statements @@ var "b",
+      "expr">: project R._Block R._Block_expression @@ var "b",
+      "stmtExprs">: Lists.map (asTerm statementToExpr) (var "stmts"),
+      "exprPart">: Optionals.match
+          (var "expr")
+          (list ([] :: [TypedTerm Expr]))
+          (lambda "e" $ list [expressionToExpr @@ var "e"]),
+      "allParts">: Lists.concat2 (var "stmtExprs") (var "exprPart")] $
+    Logic.ifElse
+      (Lists.isEmpty (var "allParts"))
+      (Serialization.cst @@ string "{}")
+      (Serialization.curlyBlock
+         @@ asTerm Serialization.halfBlockStyle
+         @@ (Serialization.newlineSep @@ var "allParts"))
 
 -- =============================================================================
 -- Patterns
@@ -406,10 +419,13 @@ enumDefToExpr = define "enumDefToExpr" $
     "docC">: project R._EnumDef R._EnumDef_doc @@ var "e",
     "derivesAttr">: derivesToExpr @@ var "derives",
     "docPart">: Optionals.match (var "docC") (list ([] :: [TypedTerm Expr])) (lambda "d" $ list [Serialization.cst @@ (toRustDocComment @@ var "d")]),
+    "pubKw">: Logic.ifElse (project R._EnumDef R._EnumDef_public @@ var "e")
+      (just $ Serialization.cst @@ string "pub")
+      nothing,
     "header">: Serialization.spaceSep @@ Optionals.givens (list [
+      var "pubKw",
       just $ Serialization.cst @@ string "enum",
-      just $ Serialization.cst @@ var "name",
-      genericParamsToExpr @@ var "generics"]),
+      just $ namedWithGenericsToExpr @@ var "name" @@ var "generics"]),
     "wherePart">: Optionals.match (var "whereC") nothing (lambda "w" $ just $ whereClauseToExpr @@ var "w"),
     "body">: Serialization.curlyBracesList @@ nothing @@ Serialization.halfBlockStyle @@
       (Lists.map (asTerm enumVariantToExpr) (var "variants"))] $
@@ -447,18 +463,25 @@ enumVariantToExpr = define "enumVariantToExpr" $
     "docPart">: Optionals.match (var "docC") (list ([] :: [TypedTerm Expr])) (lambda "d" $ list [Serialization.cst @@ (toRustDocComment @@ var "d")])] $
     Serialization.newlineSep @@ Lists.concat (list [
       var "docPart",
-      list [Serialization.spaceSep @@ list [
-        Serialization.cst @@ var "name",
-        enumVariantBodyToExpr @@ var "body"]]])
+      list [match R._EnumVariantBody (var "body") Nothing [
+        R._EnumVariantBody_unit>>: constant $ Serialization.cst @@ var "name",
+        R._EnumVariantBody_tuple>>: constant $ Serialization.noSep @@ list [
+          Serialization.cst @@ var "name",
+          enumVariantBodyToExpr @@ var "body"],
+        R._EnumVariantBody_struct>>: constant $ Serialization.spaceSep @@ list [
+          Serialization.cst @@ var "name",
+          enumVariantBodyToExpr @@ var "body"]]]])
 
+-- | Serialize an expression path. Generic arguments take the turbofish form.
 exprPathToExpr :: TypedTermDefinition (R.ExprPath -> Expr)
 exprPathToExpr = define "exprPathToExpr" $
-  doc "Serialize an expression path" $
-  lambda "ep" $ lets [
-    "global">: project R._ExprPath R._ExprPath_global @@ var "ep",
-    "segs">: project R._ExprPath R._ExprPath_segments @@ var "ep",
-    "prefix">: Logic.ifElse (var "global") (string "::") (string ""),
-    "segStrs">: Lists.map (lambda "s" $ Serialization.printExpr @@ (pathSegmentToExpr @@ var "s")) (var "segs")] $
+  doc "Serialize an expression path. Generic arguments take the turbofish form." $
+  lambda "ep" $
+    lets [
+      "global">: project R._ExprPath R._ExprPath_global @@ var "ep",
+      "segs">: project R._ExprPath R._ExprPath_segments @@ var "ep",
+      "prefix">: Logic.ifElse (var "global") (string "::") (string ""),
+      "segStrs">: Lists.map (lambda "s" $ Serialization.printExpr @@ (exprPathSegmentToExpr @@ var "s")) (var "segs")] $
     Serialization.cst @@ (Strings.concat2 (var "prefix") (Strings.join (string "::") (var "segStrs")))
 
 expressionToExpr :: TypedTermDefinition (R.Expression -> Expr)
@@ -498,7 +521,7 @@ expressionToExpr = define "expressionToExpr" $
       R._Expression_assign>>: lambda "a" $ assignExprToExpr @@ var "a",
       R._Expression_compoundAssign>>: lambda "c" $ compoundAssignExprToExpr @@ var "c",
       R._Expression_macro>>: lambda "m" $ macroInvocationToExpr @@ var "m",
-      R._Expression_paren>>: lambda "e" $ Serialization.parenthesize @@ (expressionToExpr @@ var "e")]
+      R._Expression_paren>>: lambda "e" $ Serialization.parens @@ (expressionToExpr @@ var "e")]
 
 fieldAccessExprToExpr :: TypedTermDefinition (R.FieldAccessExpr -> Expr)
 fieldAccessExprToExpr = define "fieldAccessExprToExpr" $
@@ -858,7 +881,7 @@ literalToExpr = define "literalToExpr" $
     match R._Literal (var "lit") Nothing [
       R._Literal_integer>>: lambda "il" $ integerLiteralToExpr @@ var "il",
       R._Literal_float>>: lambda "fl" $ floatLiteralToExpr @@ var "fl",
-      R._Literal_string>>: lambda "s" $ Serialization.cst @@ (Literals.printString $ var "s"),
+      R._Literal_string>>: lambda "s" $ Serialization.cst @@ (rustStringLiteral @@ var "s"),
       R._Literal_rawString>>: lambda "s" $ Serialization.cst @@ (Strings.concat (list [string "r\"", var "s", string "\""])),
       R._Literal_byteString>>: lambda "bs" $ Serialization.cst @@ string "b\"...\"", -- TODO: Proper binary encoding
       R._Literal_char>>: lambda "c" $ Serialization.cst @@ (Strings.concat (list [string "'", Literals.printUint32 $ var "c", string "'"])),
@@ -899,22 +922,30 @@ macroInvocationToExpr = define "macroInvocationToExpr" $
 -- Statements
 -- =============================================================================
 
+-- | Serialize a match arm. The enclosing match separates the arms.
 matchArmToExpr :: TypedTermDefinition (R.MatchArm -> Expr)
 matchArmToExpr = define "matchArmToExpr" $
-  doc "Serialize a match arm" $
-  lambda "arm" $ lets [
-    "pat">: project R._MatchArm R._MatchArm_pattern @@ var "arm",
-    "guard">: project R._MatchArm R._MatchArm_guard @@ var "arm",
-    "body">: project R._MatchArm R._MatchArm_body @@ var "arm",
-    "guardPart">: Optionals.match (var "guard") nothing (lambda "g" $ just $ Serialization.spaceSep @@ list [
-      Serialization.cst @@ string "if",
-      expressionToExpr @@ var "g"])] $
-    Serialization.spaceSep @@ Optionals.givens (list [
-      just $ patternToExpr @@ var "pat",
-      var "guardPart",
-      just $ Serialization.cst @@ string "=>",
-      just $ expressionToExpr @@ var "body",
-      just $ Serialization.cst @@ string ","])
+  doc "Serialize a match arm. The enclosing match separates the arms." $
+  lambda "arm" $
+    lets [
+      "pat">: project R._MatchArm R._MatchArm_pattern @@ var "arm",
+      "guard">: project R._MatchArm R._MatchArm_guard @@ var "arm",
+      "body">: project R._MatchArm R._MatchArm_body @@ var "arm",
+      "guardPart">: Optionals.match
+          (var "guard")
+          nothing
+          (lambda "g" $
+             just
+               (Serialization.spaceSep
+                  @@ (list [Serialization.cst @@ string "if", expressionToExpr @@ var "g"])))] $
+    Serialization.spaceSep
+      @@ (Optionals.givens
+            (list
+               [
+                 just (patternToExpr @@ var "pat"),
+                 var "guardPart",
+                 just (Serialization.cst @@ string "=>"),
+                 just (expressionToExpr @@ var "body")]))
 
 matchExprToExpr :: TypedTermDefinition (R.MatchExpr -> Expr)
 matchExprToExpr = define "matchExprToExpr" $
@@ -986,15 +1017,23 @@ modDefToExpr = define "modDefToExpr" $
 -- Impl blocks
 -- =============================================================================
 
+namedWithGenericsToExpr :: TypedTermDefinition (String -> [R.GenericParam] -> Expr)
+namedWithGenericsToExpr = define "namedWithGenericsToExpr" $
+  doc "Serialize an item name followed by its generic parameters, if any" $
+  lambda "name" $ lambda "gps" $
+    Optionals.match (genericParamsToExpr @@ var "gps")
+      (Serialization.cst @@ var "name")
+      (lambda "g" $ Serialization.noSep @@ list [Serialization.cst @@ var "name", var "g"])
+
 pathSegmentToExpr :: TypedTermDefinition (R.PathSegment -> Expr)
 pathSegmentToExpr = define "pathSegmentToExpr" $
   doc "Serialize a path segment" $
   lambda "seg" $ lets [
     "name">: project R._PathSegment R._PathSegment_name @@ var "seg",
     "args">: project R._PathSegment R._PathSegment_arguments @@ var "seg"] $
-    Serialization.spaceSep @@ Optionals.givens (list [
-      just $ Serialization.cst @@ var "name",
-      genericArgumentsToExpr @@ var "args"])
+    Optionals.match (genericArgumentsToExpr @@ var "args")
+      (Serialization.cst @@ var "name")
+      (lambda "a" $ Serialization.noSep @@ list [Serialization.cst @@ var "name", var "a"])
 
 patternToExpr :: TypedTermDefinition (R.Pattern -> Expr)
 patternToExpr = define "patternToExpr" $
@@ -1013,7 +1052,7 @@ patternToExpr = define "patternToExpr" $
       R._Pattern_path>>: lambda "ep" $ exprPathToExpr @@ var "ep",
       R._Pattern_range>>: lambda "rp" $ rangePatternToExpr @@ var "rp",
       R._Pattern_rest>>: constant $ Serialization.cst @@ string "..",
-      R._Pattern_paren>>: lambda "p" $ Serialization.parenthesize @@ (patternToExpr @@ var "p")]
+      R._Pattern_paren>>: lambda "p" $ Serialization.parens @@ (patternToExpr @@ var "p")]
 
 rangeExprToExpr :: TypedTermDefinition (R.RangeExpr -> Expr)
 rangeExprToExpr = define "rangeExprToExpr" $
@@ -1117,8 +1156,8 @@ structBodyToExpr = define "structBodyToExpr" $
         Serialization.curlyBracesList @@ nothing @@ Serialization.halfBlockStyle @@
           (Lists.map (asTerm structFieldToExpr) (var "fields")),
       R._StructBody_tuple>>: lambda "fields" $
-        Serialization.spaceSep @@ list [
-          Serialization.parenListAdaptive @@ (Lists.map (lambda "f" $ typeToExpr @@ (project R._TupleField R._TupleField_type @@ var "f")) (var "fields")),
+        Serialization.noSep @@ list [
+          Serialization.parenListAdaptive @@ (Lists.map (asTerm tupleFieldToExpr) (var "fields")),
           Serialization.cst @@ string ";"],
       R._StructBody_unit>>: constant $ Serialization.cst @@ string ";"]
 
@@ -1134,18 +1173,28 @@ structDefToExpr = define "structDefToExpr" $
     "docC">: project R._StructDef R._StructDef_doc @@ var "s",
     "derivesAttr">: derivesToExpr @@ var "derives",
     "docPart">: Optionals.match (var "docC") (list ([] :: [TypedTerm Expr])) (lambda "d" $ list [Serialization.cst @@ (toRustDocComment @@ var "d")]),
+    "pubKw">: Logic.ifElse (project R._StructDef R._StructDef_public @@ var "s")
+      (just $ Serialization.cst @@ string "pub")
+      nothing,
     "header">: Serialization.spaceSep @@ Optionals.givens (list [
+      var "pubKw",
       just $ Serialization.cst @@ string "struct",
-      just $ Serialization.cst @@ var "name",
-      genericParamsToExpr @@ var "generics"]),
-    "wherePart">: Optionals.match (var "whereC") nothing (lambda "w" $ just $ whereClauseToExpr @@ var "w")] $
+      just $ namedWithGenericsToExpr @@ var "name" @@ var "generics"]),
+    "wherePart">: Optionals.match (var "whereC") nothing (lambda "w" $ just $ whereClauseToExpr @@ var "w"),
+    "spaced">: Serialization.spaceSep @@ Optionals.givens (list [
+      just $ var "header",
+      var "wherePart",
+      just $ structBodyToExpr @@ var "body"]),
+    "attached">: Serialization.noSep @@ list [
+      Serialization.spaceSep @@ Optionals.givens (list [just $ var "header", var "wherePart"]),
+      structBodyToExpr @@ var "body"]] $
     Serialization.newlineSep @@ Lists.concat (list [
       var "docPart",
       Optionals.match (var "derivesAttr") (list ([] :: [TypedTerm Expr])) (lambda "d" $ list [var "d"]),
-      list [Serialization.spaceSep @@ Optionals.givens (list [
-        just $ var "header",
-        var "wherePart",
-        just $ structBodyToExpr @@ var "body"])]])
+      list [match R._StructBody (var "body") Nothing [
+        R._StructBody_named>>: constant $ var "spaced",
+        R._StructBody_tuple>>: constant $ var "attached",
+        R._StructBody_unit>>: constant $ var "attached"]]])
 
 structExprToExpr :: TypedTermDefinition (R.StructExpr -> Expr)
 structExprToExpr = define "structExprToExpr" $
@@ -1324,6 +1373,17 @@ traitTypeToExpr = define "traitTypeToExpr" $
       var "defPart",
       just $ Serialization.cst @@ string ";"])
 
+tupleFieldToExpr :: TypedTermDefinition (R.TupleField -> Expr)
+tupleFieldToExpr = define "tupleFieldToExpr" $
+  doc "Serialize a tuple struct field" $
+  lambda "field" $ lets [
+    "pubKw">: Logic.ifElse (project R._TupleField R._TupleField_public @@ var "field")
+      (just $ Serialization.cst @@ string "pub")
+      nothing] $
+    Serialization.spaceSep @@ Optionals.givens (list [
+      var "pubKw",
+      just $ typeToExpr @@ (project R._TupleField R._TupleField_type @@ var "field")])
+
 tupleIndexExprToExpr :: TypedTermDefinition (R.TupleIndexExpr -> Expr)
 tupleIndexExprToExpr = define "tupleIndexExprToExpr" $
   doc "Serialize a tuple index expression" $
@@ -1353,16 +1413,18 @@ typeAliasToExpr = define "typeAliasToExpr" $
     "generics">: project R._TypeAlias R._TypeAlias_generics @@ var "ta",
     "typ">: project R._TypeAlias R._TypeAlias_type @@ var "ta",
     "docC">: project R._TypeAlias R._TypeAlias_doc @@ var "ta",
-    "docPart">: Optionals.match (var "docC") (list ([] :: [TypedTerm Expr])) (lambda "d" $ list [Serialization.cst @@ (toRustDocComment @@ var "d")])] $
+    "docPart">: Optionals.match (var "docC") (list ([] :: [TypedTerm Expr])) (lambda "d" $ list [Serialization.cst @@ (toRustDocComment @@ var "d")]),
+    "pubKw">: Logic.ifElse (project R._TypeAlias R._TypeAlias_public @@ var "ta")
+      (just $ Serialization.cst @@ string "pub")
+      nothing] $
     Serialization.newlineSep @@ Lists.concat (list [
       var "docPart",
       list [Serialization.spaceSep @@ Optionals.givens (list [
+        var "pubKw",
         just $ Serialization.cst @@ string "type",
-        just $ Serialization.cst @@ var "name",
-        genericParamsToExpr @@ var "generics",
+        just $ namedWithGenericsToExpr @@ var "name" @@ var "generics",
         just $ Serialization.cst @@ string "=",
-        just $ typeToExpr @@ var "typ",
-        just $ Serialization.cst @@ string ";"])]])
+        just $ Serialization.noSep @@ list [typeToExpr @@ var "typ", Serialization.cst @@ string ";"]])]])
 
 -- =============================================================================
 -- Const, static, module definitions
@@ -1557,3 +1619,44 @@ whileExprToExpr = define "whileExprToExpr" $
       just $ Serialization.cst @@ string "while",
       just $ var "condExpr",
       just $ blockToExpr @@ var "body"])
+
+-- | Serialize a segment of an expression path, where generic arguments follow a double colon
+exprPathSegmentToExpr :: TypedTermDefinition (R.PathSegment -> Expr)
+exprPathSegmentToExpr = define "exprPathSegmentToExpr" $
+  doc "Serialize a segment of an expression path, where generic arguments follow a double colon" $
+  lambda "seg" $
+    lets [
+      "name">: project R._PathSegment R._PathSegment_name @@ var "seg",
+      "args">: project R._PathSegment R._PathSegment_arguments @@ var "seg"] $
+    Optionals.match
+      (genericArgumentsToExpr @@ var "args")
+      (Serialization.cst @@ var "name")
+      (lambda "a" $
+         Serialization.noSep
+           @@ (list [Serialization.cst @@ var "name", Serialization.cst @@ string "::", var "a"]))
+
+-- | A string as a double-quoted Rust literal. Rust source is UTF-8, so only quotes, backslashes and common control characters are escaped.
+rustStringLiteral :: TypedTermDefinition (String -> String)
+rustStringLiteral = define "rustStringLiteral" $
+  doc "A string as a double-quoted Rust literal. Rust source is UTF-8, so only quotes, backslashes and common control characters are escaped." $
+  lambda "s" $
+    "escapeChar" <~ (lambda "c" $
+         Logic.ifElse
+           (Equality.equal (var "c") (int32 34))
+           (string "\\\"")
+           (Logic.ifElse
+              (Equality.equal (var "c") (int32 92))
+              (string "\\\\")
+              (Logic.ifElse
+                 (Equality.equal (var "c") (int32 10))
+                 (string "\\n")
+                 (Logic.ifElse
+                    (Equality.equal (var "c") (int32 13))
+                    (string "\\r")
+                    (Logic.ifElse
+                       (Equality.equal (var "c") (int32 9))
+                       (string "\\t")
+                       (Strings.fromList (Lists.singleton (var "c")))))))) $
+    Strings.concat
+      (list
+         [string "\"", Strings.concat (Lists.map (var "escapeChar") (Strings.toList (var "s"))), string "\""])

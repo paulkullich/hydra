@@ -1,0 +1,42 @@
+name: Rust host conformance
+on:
+  push:
+    paths: &inputs
+      - 'hydra.json'
+      - 'packages/hydra-kernel/**'
+      - 'packages/hydra-rust/**'
+      - 'dist/json/hydra-kernel/**'
+      - 'heads/python/src/main/python/hydra/generation.py'
+      - 'heads/rust/**'
+      - 'overlay/rust/**'
+      - 'bin/sync-rust.sh'
+      - 'bin/bootstrap-matrix.py'
+      - '.github/workflows/rust-host.yml'
+  pull_request:
+    paths: *inputs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install the pinned bootstrap seed
+        run: |
+          seed=$(python3 -c 'import json; print(json.load(open("hydra.json"))["hostVersion"])')
+          python3 -m pip install "hydra-kernel==$seed"
+      - name: Generate both crates and run Rust, shared and LLVM tests
+        run: bin/sync-rust.sh --jobs 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: python-to-rust
+          path: heads/rust/target/bootstrap-matrix/

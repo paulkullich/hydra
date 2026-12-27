@@ -399,11 +399,24 @@
                           "application": {
                             "function": {
                               "application": {
-                                "function": {"variable": "hydra.core.serialization.curlyBracesList"},
-                                "argument": {"typeApplication": {"body": {"optional": null}, "type": {"literal": "string"}}}}},
-                            "argument": {"variable": "hydra.core.serialization.halfBlockStyle"}}},
-                        "argument": {"variable": "allParts"}}}}}}},
-            "annotation": {"map": [{"key": {"variable": "description"}, "value": {"literal": {"string": "Serialize a block"}}}]}}}}},
+                                "function": {"typeApplication": {"body": {"variable": "hydra.core.lib.logic.ifElse"}, "type": {"variable": "hydra.core.ast.Expr"}}},
+                                "argument": {
+                                  "application": {
+                                    "function": {"typeApplication": {"body": {"variable": "hydra.core.lib.lists.isEmpty"}, "type": {"variable": "hydra.core.ast.Expr"}}},
+                                    "argument": {"variable": "allParts"}}}}},
+                            "argument": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"literal": {"string": "{}"}}}}}},
+                        "argument": {
+                          "application": {
+                            "function": {
+                              "application": {
+                                "function": {"variable": "hydra.core.serialization.curlyBlock"},
+                                "argument": {"variable": "hydra.core.serialization.halfBlockStyle"}}},
+                            "argument": {"application": {"function": {"variable": "hydra.core.serialization.newlineSep"}, "argument": {"variable": "allParts"}}}}}}}}}}},
+            "annotation": {
+              "map": [
+                {
+                  "key": {"variable": "description"},
+                  "value": {"literal": {"string": "Serialize a block. Statements end in a semicolon and are separated by newlines."}}}]}}}}},
     {
       "term": {
         "name": "hydra.rust.serde.callExprToExpr",
@@ -994,6 +1007,24 @@
                                         "argument": {"application": {"function": {"variable": "hydra.rust.serde.toRustDocComment"}, "argument": {"variable": "d"}}}}}]}}}}},
                         "typeScheme": {"variables": [], "body": {"list": {"variable": "hydra.core.ast.Expr"}}, "constraints": []}},
                       {
+                        "name": "pubKw",
+                        "term": {
+                          "application": {
+                            "function": {
+                              "application": {
+                                "function": {
+                                  "application": {
+                                    "function": {
+                                      "typeApplication": {"body": {"variable": "hydra.core.lib.logic.ifElse"}, "type": {"optional": {"variable": "hydra.core.ast.Expr"}}}},
+                                    "argument": {
+                                      "application": {
+                                        "function": {"project": {"typeName": "hydra.rust.syntax.EnumDef", "fieldName": "public"}},
+                                        "argument": {"variable": "e"}}}}},
+                                "argument": {
+                                  "optional": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"literal": {"string": "pub"}}}}}}},
+                            "argument": {"typeApplication": {"body": {"optional": null}, "type": {"variable": "hydra.core.ast.Expr"}}}}},
+                        "typeScheme": {"variables": [], "body": {"optional": {"variable": "hydra.core.ast.Expr"}}, "constraints": []}},
+                      {
                         "name": "header",
                         "term": {
                           "application": {
@@ -1004,12 +1035,15 @@
                                   "typeApplication": {"body": {"variable": "hydra.core.lib.optionals.givens"}, "type": {"variable": "hydra.core.ast.Expr"}}},
                                 "argument": {
                                   "list": [
+                                    {"variable": "pubKw"},
                                     {
                                       "optional": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"literal": {"string": "enum"}}}}},
                                     {
-                                      "optional": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"variable": "name"}}}},
-                                    {
-                                      "application": {"function": {"variable": "hydra.rust.serde.genericParamsToExpr"}, "argument": {"variable": "generics"}}}]}}}}},
+                                      "optional": {
+                                        "application": {
+                                          "function": {
+                                            "application": {"function": {"variable": "hydra.rust.serde.namedWithGenericsToExpr"}, "argument": {"variable": "name"}}},
+                                          "argument": {"variable": "generics"}}}}]}}}}},
                         "typeScheme": {"variables": [], "body": {"variable": "hydra.core.ast.Expr"}, "constraints": []}},
                       {
                         "name": "wherePart",
@@ -1238,12 +1272,105 @@
                                   "list": [
                                     {
                                       "application": {
-                                        "function": {"variable": "hydra.core.serialization.spaceSep"},
-                                        "argument": {
-                                          "list": [
-                                            {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"variable": "name"}}},
-                                            {"application": {"function": {"variable": "hydra.rust.serde.enumVariantBodyToExpr"}, "argument": {"variable": "body"}}}]}}}]}]}}}}}}}}},
+                                        "function": {
+                                          "cases": {
+                                            "typeName": "hydra.rust.syntax.EnumVariantBody",
+                                            "cases": [
+                                              {
+                                                "name": "unit",
+                                                "handler": {
+                                                  "lambda": {
+                                                    "parameter": "_",
+                                                    "domain": "unit",
+                                                    "body": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"variable": "name"}}}}}},
+                                              {
+                                                "name": "tuple",
+                                                "handler": {
+                                                  "lambda": {
+                                                    "parameter": "_",
+                                                    "domain": {"list": {"variable": "hydra.rust.syntax.Type"}},
+                                                    "body": {
+                                                      "application": {
+                                                        "function": {"variable": "hydra.core.serialization.noSep"},
+                                                        "argument": {
+                                                          "list": [
+                                                            {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"variable": "name"}}},
+                                                            {"application": {"function": {"variable": "hydra.rust.serde.enumVariantBodyToExpr"}, "argument": {"variable": "body"}}}]}}}}}},
+                                              {
+                                                "name": "struct",
+                                                "handler": {
+                                                  "lambda": {
+                                                    "parameter": "_",
+                                                    "domain": {"list": {"variable": "hydra.rust.syntax.StructField"}},
+                                                    "body": {
+                                                      "application": {
+                                                        "function": {"variable": "hydra.core.serialization.spaceSep"},
+                                                        "argument": {
+                                                          "list": [
+                                                            {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"variable": "name"}}},
+                                                            {"application": {"function": {"variable": "hydra.rust.serde.enumVariantBodyToExpr"}, "argument": {"variable": "body"}}}]}}}}}}]}},
+                                        "argument": {"variable": "body"}}}]}]}}}}}}}}},
             "annotation": {"map": [{"key": {"variable": "description"}, "value": {"literal": {"string": "Serialize an enum variant"}}}]}}}}},
+    {
+      "term": {
+        "name": "hydra.rust.serde.exprPathSegmentToExpr",
+        "signature": {
+          "typeParameters": [],
+          "parameters": [{"name": "arg0", "type": {"variable": "hydra.rust.syntax.PathSegment"}, "isLazy": false}],
+          "result": {"type": {"variable": "hydra.core.ast.Expr"}}},
+        "body": {
+          "annotated": {
+            "body": {
+              "lambda": {
+                "parameter": "seg",
+                "domain": {"variable": "hydra.rust.syntax.PathSegment"},
+                "body": {
+                  "let": {
+                    "bindings": [
+                      {
+                        "name": "name",
+                        "term": {
+                          "application": {
+                            "function": {"project": {"typeName": "hydra.rust.syntax.PathSegment", "fieldName": "name"}},
+                            "argument": {"variable": "seg"}}},
+                        "typeScheme": {"variables": [], "body": {"literal": "string"}, "constraints": []}},
+                      {
+                        "name": "args",
+                        "term": {
+                          "application": {
+                            "function": {"project": {"typeName": "hydra.rust.syntax.PathSegment", "fieldName": "arguments"}},
+                            "argument": {"variable": "seg"}}},
+                        "typeScheme": {"variables": [], "body": {"variable": "hydra.rust.syntax.GenericArguments"}, "constraints": []}}],
+                    "body": {
+                      "application": {
+                        "function": {
+                          "application": {
+                            "function": {
+                              "application": {
+                                "function": {
+                                  "typeApplication": {
+                                    "body": {
+                                      "typeApplication": {"body": {"variable": "hydra.core.lib.optionals.match"}, "type": {"variable": "hydra.core.ast.Expr"}}},
+                                    "type": {"variable": "hydra.core.ast.Expr"}}},
+                                "argument": {"application": {"function": {"variable": "hydra.rust.serde.genericArgumentsToExpr"}, "argument": {"variable": "args"}}}}},
+                            "argument": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"variable": "name"}}}}},
+                        "argument": {
+                          "lambda": {
+                            "parameter": "a",
+                            "domain": {"variable": "hydra.core.ast.Expr"},
+                            "body": {
+                              "application": {
+                                "function": {"variable": "hydra.core.serialization.noSep"},
+                                "argument": {
+                                  "list": [
+                                    {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"variable": "name"}}},
+                                    {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"literal": {"string": "::"}}}},
+                                    {"variable": "a"}]}}}}}}}}}}},
+            "annotation": {
+              "map": [
+                {
+                  "key": {"variable": "description"},
+                  "value": {"literal": {"string": "Serialize a segment of an expression path, where generic arguments follow a double colon"}}}]}}}}},
     {
       "term": {
         "name": "hydra.rust.serde.exprPathToExpr",
@@ -1305,7 +1432,7 @@
                                     "body": {
                                       "application": {
                                         "function": {"variable": "hydra.core.serialization.printExpr"},
-                                        "argument": {"application": {"function": {"variable": "hydra.rust.serde.pathSegmentToExpr"}, "argument": {"variable": "s"}}}}}}}}},
+                                        "argument": {"application": {"function": {"variable": "hydra.rust.serde.exprPathSegmentToExpr"}, "argument": {"variable": "s"}}}}}}}}},
                             "argument": {"variable": "segs"}}},
                         "typeScheme": {"variables": [], "body": {"list": {"literal": "string"}}, "constraints": []}}],
                     "body": {
@@ -1318,7 +1445,11 @@
                               "application": {
                                 "function": {"application": {"function": {"variable": "hydra.core.lib.strings.join"}, "argument": {"literal": {"string": "::"}}}},
                                 "argument": {"variable": "segStrs"}}}}}}}}}}},
-            "annotation": {"map": [{"key": {"variable": "description"}, "value": {"literal": {"string": "Serialize an expression path"}}}]}}}}},
+            "annotation": {
+              "map": [
+                {
+                  "key": {"variable": "description"},
+                  "value": {"literal": {"string": "Serialize an expression path. Generic arguments take the turbofish form."}}}]}}}}},
     {
       "term": {
         "name": "hydra.rust.serde.expressionToExpr",
@@ -1661,7 +1792,7 @@
                                 "domain": {"variable": "hydra.rust.syntax.Expression"},
                                 "body": {
                                   "application": {
-                                    "function": {"variable": "hydra.core.serialization.parenthesize"},
+                                    "function": {"variable": "hydra.core.serialization.parens"},
                                     "argument": {"application": {"function": {"variable": "hydra.rust.serde.expressionToExpr"}, "argument": {"variable": "e"}}}}}}}}]}},
                     "argument": {"variable": "expr"}}}}},
             "annotation": {"map": [{"key": {"variable": "description"}, "value": {"literal": {"string": "Serialize a Rust expression"}}}]}}}}},
@@ -3762,7 +3893,7 @@
                                 "body": {
                                   "application": {
                                     "function": {"variable": "hydra.core.serialization.cst"},
-                                    "argument": {"application": {"function": {"variable": "hydra.core.lib.literals.printString"}, "argument": {"variable": "s"}}}}}}}},
+                                    "argument": {"application": {"function": {"variable": "hydra.rust.serde.rustStringLiteral"}, "argument": {"variable": "s"}}}}}}}},
                           {
                             "name": "rawString",
                             "handler": {
@@ -4078,10 +4209,12 @@
                                 {
                                   "optional": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"literal": {"string": "=>"}}}}},
                                 {
-                                  "optional": {"application": {"function": {"variable": "hydra.rust.serde.expressionToExpr"}, "argument": {"variable": "body"}}}},
-                                {
-                                  "optional": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"literal": {"string": ","}}}}}]}}}}}}}}},
-            "annotation": {"map": [{"key": {"variable": "description"}, "value": {"literal": {"string": "Serialize a match arm"}}}]}}}}},
+                                  "optional": {"application": {"function": {"variable": "hydra.rust.serde.expressionToExpr"}, "argument": {"variable": "body"}}}}]}}}}}}}}},
+            "annotation": {
+              "map": [
+                {
+                  "key": {"variable": "description"},
+                  "value": {"literal": {"string": "Serialize a match arm. The enclosing match separates the arms."}}}]}}}}},
     {
       "term": {
         "name": "hydra.rust.serde.matchExprToExpr",
@@ -4410,6 +4543,54 @@
             "annotation": {"map": [{"key": {"variable": "description"}, "value": {"literal": {"string": "Serialize a module definition"}}}]}}}}},
     {
       "term": {
+        "name": "hydra.rust.serde.namedWithGenericsToExpr",
+        "signature": {
+          "typeParameters": [],
+          "parameters": [
+            {"name": "arg0", "type": {"literal": "string"}, "isLazy": false},
+            {"name": "arg1", "type": {"list": {"variable": "hydra.rust.syntax.GenericParam"}}, "isLazy": false}],
+          "result": {"type": {"variable": "hydra.core.ast.Expr"}}},
+        "body": {
+          "annotated": {
+            "body": {
+              "lambda": {
+                "parameter": "name",
+                "domain": {"literal": "string"},
+                "body": {
+                  "lambda": {
+                    "parameter": "gps",
+                    "domain": {"list": {"variable": "hydra.rust.syntax.GenericParam"}},
+                    "body": {
+                      "application": {
+                        "function": {
+                          "application": {
+                            "function": {
+                              "application": {
+                                "function": {
+                                  "typeApplication": {
+                                    "body": {
+                                      "typeApplication": {"body": {"variable": "hydra.core.lib.optionals.match"}, "type": {"variable": "hydra.core.ast.Expr"}}},
+                                    "type": {"variable": "hydra.core.ast.Expr"}}},
+                                "argument": {"application": {"function": {"variable": "hydra.rust.serde.genericParamsToExpr"}, "argument": {"variable": "gps"}}}}},
+                            "argument": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"variable": "name"}}}}},
+                        "argument": {
+                          "lambda": {
+                            "parameter": "g",
+                            "domain": {"variable": "hydra.core.ast.Expr"},
+                            "body": {
+                              "application": {
+                                "function": {"variable": "hydra.core.serialization.noSep"},
+                                "argument": {
+                                  "list": [
+                                    {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"variable": "name"}}},
+                                    {"variable": "g"}]}}}}}}}}}}},
+            "annotation": {
+              "map": [
+                {
+                  "key": {"variable": "description"},
+                  "value": {"literal": {"string": "Serialize an item name followed by its generic parameters, if any"}}}]}}}}},
+    {
+      "term": {
         "name": "hydra.rust.serde.pathSegmentToExpr",
         "signature": {
           "typeParameters": [],
@@ -4440,16 +4621,28 @@
                         "typeScheme": {"variables": [], "body": {"variable": "hydra.rust.syntax.GenericArguments"}, "constraints": []}}],
                     "body": {
                       "application": {
-                        "function": {"variable": "hydra.core.serialization.spaceSep"},
-                        "argument": {
+                        "function": {
                           "application": {
                             "function": {
-                              "typeApplication": {"body": {"variable": "hydra.core.lib.optionals.givens"}, "type": {"variable": "hydra.core.ast.Expr"}}},
-                            "argument": {
-                              "list": [
-                                {
-                                  "optional": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"variable": "name"}}}},
-                                {"application": {"function": {"variable": "hydra.rust.serde.genericArgumentsToExpr"}, "argument": {"variable": "args"}}}]}}}}}}}}},
+                              "application": {
+                                "function": {
+                                  "typeApplication": {
+                                    "body": {
+                                      "typeApplication": {"body": {"variable": "hydra.core.lib.optionals.match"}, "type": {"variable": "hydra.core.ast.Expr"}}},
+                                    "type": {"variable": "hydra.core.ast.Expr"}}},
+                                "argument": {"application": {"function": {"variable": "hydra.rust.serde.genericArgumentsToExpr"}, "argument": {"variable": "args"}}}}},
+                            "argument": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"variable": "name"}}}}},
+                        "argument": {
+                          "lambda": {
+                            "parameter": "a",
+                            "domain": {"variable": "hydra.core.ast.Expr"},
+                            "body": {
+                              "application": {
+                                "function": {"variable": "hydra.core.serialization.noSep"},
+                                "argument": {
+                                  "list": [
+                                    {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"variable": "name"}}},
+                                    {"variable": "a"}]}}}}}}}}}}},
             "annotation": {"map": [{"key": {"variable": "description"}, "value": {"literal": {"string": "Serialize a path segment"}}}]}}}}},
     {
       "term": {
@@ -4615,7 +4808,7 @@
                                 "domain": {"variable": "hydra.rust.syntax.Pattern"},
                                 "body": {
                                   "application": {
-                                    "function": {"variable": "hydra.core.serialization.parenthesize"},
+                                    "function": {"variable": "hydra.core.serialization.parens"},
                                     "argument": {"application": {"function": {"variable": "hydra.rust.serde.patternToExpr"}, "argument": {"variable": "p"}}}}}}}}]}},
                     "argument": {"variable": "pat"}}}}},
             "annotation": {"map": [{"key": {"variable": "description"}, "value": {"literal": {"string": "Serialize a pattern"}}}]}}}}},
@@ -5036,6 +5229,141 @@
             "annotation": {"map": [{"key": {"variable": "description"}, "value": {"literal": {"string": "Serialize a reference type"}}}]}}}}},
     {
       "term": {
+        "name": "hydra.rust.serde.rustStringLiteral",
+        "signature": {
+          "typeParameters": [],
+          "parameters": [{"name": "arg0", "type": {"literal": "string"}, "isLazy": false}],
+          "result": {"type": {"literal": "string"}}},
+        "body": {
+          "annotated": {
+            "body": {
+              "lambda": {
+                "parameter": "s",
+                "domain": {"literal": "string"},
+                "body": {
+                  "let": {
+                    "bindings": [
+                      {
+                        "name": "escapeChar",
+                        "term": {
+                          "lambda": {
+                            "parameter": "c",
+                            "domain": {"literal": {"integer": "int32"}},
+                            "body": {
+                              "application": {
+                                "function": {
+                                  "application": {
+                                    "function": {
+                                      "application": {
+                                        "function": {"typeApplication": {"body": {"variable": "hydra.core.lib.logic.ifElse"}, "type": {"literal": "string"}}},
+                                        "argument": {
+                                          "application": {
+                                            "function": {
+                                              "application": {
+                                                "function": {"typeApplication": {"body": {"variable": "hydra.core.lib.equality.equal"}, "type": {"literal": {"integer": "int32"}}}},
+                                                "argument": {"variable": "c"}}},
+                                            "argument": {"literal": {"integer": {"int32": 34}}}}}}},
+                                    "argument": {"literal": {"string": "\\\""}}}},
+                                "argument": {
+                                  "application": {
+                                    "function": {
+                                      "application": {
+                                        "function": {
+                                          "application": {
+                                            "function": {"typeApplication": {"body": {"variable": "hydra.core.lib.logic.ifElse"}, "type": {"literal": "string"}}},
+                                            "argument": {
+                                              "application": {
+                                                "function": {
+                                                  "application": {
+                                                    "function": {"typeApplication": {"body": {"variable": "hydra.core.lib.equality.equal"}, "type": {"literal": {"integer": "int32"}}}},
+                                                    "argument": {"variable": "c"}}},
+                                                "argument": {"literal": {"integer": {"int32": 92}}}}}}},
+                                        "argument": {"literal": {"string": "\\\\"}}}},
+                                    "argument": {
+                                      "application": {
+                                        "function": {
+                                          "application": {
+                                            "function": {
+                                              "application": {
+                                                "function": {"typeApplication": {"body": {"variable": "hydra.core.lib.logic.ifElse"}, "type": {"literal": "string"}}},
+                                                "argument": {
+                                                  "application": {
+                                                    "function": {
+                                                      "application": {
+                                                        "function": {"typeApplication": {"body": {"variable": "hydra.core.lib.equality.equal"}, "type": {"literal": {"integer": "int32"}}}},
+                                                        "argument": {"variable": "c"}}},
+                                                    "argument": {"literal": {"integer": {"int32": 10}}}}}}},
+                                            "argument": {"literal": {"string": "\\n"}}}},
+                                        "argument": {
+                                          "application": {
+                                            "function": {
+                                              "application": {
+                                                "function": {
+                                                  "application": {
+                                                    "function": {"typeApplication": {"body": {"variable": "hydra.core.lib.logic.ifElse"}, "type": {"literal": "string"}}},
+                                                    "argument": {
+                                                      "application": {
+                                                        "function": {
+                                                          "application": {
+                                                            "function": {"typeApplication": {"body": {"variable": "hydra.core.lib.equality.equal"}, "type": {"literal": {"integer": "int32"}}}},
+                                                            "argument": {"variable": "c"}}},
+                                                        "argument": {"literal": {"integer": {"int32": 13}}}}}}},
+                                                "argument": {"literal": {"string": "\\r"}}}},
+                                            "argument": {
+                                              "application": {
+                                                "function": {
+                                                  "application": {
+                                                    "function": {
+                                                      "application": {
+                                                        "function": {"typeApplication": {"body": {"variable": "hydra.core.lib.logic.ifElse"}, "type": {"literal": "string"}}},
+                                                        "argument": {
+                                                          "application": {
+                                                            "function": {
+                                                              "application": {
+                                                                "function": {"typeApplication": {"body": {"variable": "hydra.core.lib.equality.equal"}, "type": {"literal": {"integer": "int32"}}}},
+                                                                "argument": {"variable": "c"}}},
+                                                            "argument": {"literal": {"integer": {"int32": 9}}}}}}},
+                                                    "argument": {"literal": {"string": "\\t"}}}},
+                                                "argument": {
+                                                  "application": {
+                                                    "function": {"variable": "hydra.core.lib.strings.fromList"},
+                                                    "argument": {
+                                                      "application": {
+                                                        "function": {"typeApplication": {"body": {"variable": "hydra.core.lib.lists.singleton"}, "type": {"literal": {"integer": "int32"}}}},
+                                                        "argument": {"variable": "c"}}}}}}}}}}}}}}}}},
+                        "typeScheme": {
+                          "variables": [],
+                          "body": {"function": {"domain": {"literal": {"integer": "int32"}}, "codomain": {"literal": "string"}}},
+                          "constraints": []}}],
+                    "body": {
+                      "application": {
+                        "function": {"variable": "hydra.core.lib.strings.concat"},
+                        "argument": {
+                          "list": [
+                            {"literal": {"string": "\""}},
+                            {
+                              "application": {
+                                "function": {"variable": "hydra.core.lib.strings.concat"},
+                                "argument": {
+                                  "application": {
+                                    "function": {
+                                      "application": {
+                                        "function": {
+                                          "typeApplication": {
+                                            "body": {"typeApplication": {"body": {"variable": "hydra.core.lib.lists.map"}, "type": {"literal": {"integer": "int32"}}}},
+                                            "type": {"literal": "string"}}},
+                                        "argument": {"variable": "escapeChar"}}},
+                                    "argument": {"application": {"function": {"variable": "hydra.core.lib.strings.toList"}, "argument": {"variable": "s"}}}}}}},
+                            {"literal": {"string": "\""}}]}}}}}}},
+            "annotation": {
+              "map": [
+                {
+                  "key": {"variable": "description"},
+                  "value": {
+                    "literal": {
+                      "string": "A string as a double-quoted Rust literal. Rust source is UTF-8, so only quotes, backslashes and common control characters are escaped."}}}]}}}}},
+    {
+      "term": {
         "name": "hydra.rust.serde.statementToExpr",
         "signature": {
           "typeParameters": [],
@@ -5231,7 +5559,7 @@
                                 "domain": {"list": {"variable": "hydra.rust.syntax.TupleField"}},
                                 "body": {
                                   "application": {
-                                    "function": {"variable": "hydra.core.serialization.spaceSep"},
+                                    "function": {"variable": "hydra.core.serialization.noSep"},
                                     "argument": {
                                       "list": [
                                         {
@@ -5246,17 +5574,7 @@
                                                         "body": {
                                                           "typeApplication": {"body": {"variable": "hydra.core.lib.lists.map"}, "type": {"variable": "hydra.rust.syntax.TupleField"}}},
                                                         "type": {"variable": "hydra.core.ast.Expr"}}},
-                                                    "argument": {
-                                                      "lambda": {
-                                                        "parameter": "f",
-                                                        "domain": {"variable": "hydra.rust.syntax.TupleField"},
-                                                        "body": {
-                                                          "application": {
-                                                            "function": {"variable": "hydra.rust.serde.typeToExpr"},
-                                                            "argument": {
-                                                              "application": {
-                                                                "function": {"project": {"typeName": "hydra.rust.syntax.TupleField", "fieldName": "type"}},
-                                                                "argument": {"variable": "f"}}}}}}}}},
+                                                    "argument": {"variable": "hydra.rust.serde.tupleFieldToExpr"}}},
                                                 "argument": {"variable": "fields"}}}}},
                                         {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"literal": {"string": ";"}}}}]}}}}}},
                           {
@@ -5356,6 +5674,24 @@
                                         "argument": {"application": {"function": {"variable": "hydra.rust.serde.toRustDocComment"}, "argument": {"variable": "d"}}}}}]}}}}},
                         "typeScheme": {"variables": [], "body": {"list": {"variable": "hydra.core.ast.Expr"}}, "constraints": []}},
                       {
+                        "name": "pubKw",
+                        "term": {
+                          "application": {
+                            "function": {
+                              "application": {
+                                "function": {
+                                  "application": {
+                                    "function": {
+                                      "typeApplication": {"body": {"variable": "hydra.core.lib.logic.ifElse"}, "type": {"optional": {"variable": "hydra.core.ast.Expr"}}}},
+                                    "argument": {
+                                      "application": {
+                                        "function": {"project": {"typeName": "hydra.rust.syntax.StructDef", "fieldName": "public"}},
+                                        "argument": {"variable": "s"}}}}},
+                                "argument": {
+                                  "optional": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"literal": {"string": "pub"}}}}}}},
+                            "argument": {"typeApplication": {"body": {"optional": null}, "type": {"variable": "hydra.core.ast.Expr"}}}}},
+                        "typeScheme": {"variables": [], "body": {"optional": {"variable": "hydra.core.ast.Expr"}}, "constraints": []}},
+                      {
                         "name": "header",
                         "term": {
                           "application": {
@@ -5366,13 +5702,16 @@
                                   "typeApplication": {"body": {"variable": "hydra.core.lib.optionals.givens"}, "type": {"variable": "hydra.core.ast.Expr"}}},
                                 "argument": {
                                   "list": [
+                                    {"variable": "pubKw"},
                                     {
                                       "optional": {
                                         "application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"literal": {"string": "struct"}}}}},
                                     {
-                                      "optional": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"variable": "name"}}}},
-                                    {
-                                      "application": {"function": {"variable": "hydra.rust.serde.genericParamsToExpr"}, "argument": {"variable": "generics"}}}]}}}}},
+                                      "optional": {
+                                        "application": {
+                                          "function": {
+                                            "application": {"function": {"variable": "hydra.rust.serde.namedWithGenericsToExpr"}, "argument": {"variable": "name"}}},
+                                          "argument": {"variable": "generics"}}}}]}}}}},
                         "typeScheme": {"variables": [], "body": {"variable": "hydra.core.ast.Expr"}, "constraints": []}},
                       {
                         "name": "wherePart",
@@ -5395,7 +5734,40 @@
                                 "domain": {"variable": "hydra.rust.syntax.WhereClause"},
                                 "body": {
                                   "optional": {"application": {"function": {"variable": "hydra.rust.serde.whereClauseToExpr"}, "argument": {"variable": "w"}}}}}}}},
-                        "typeScheme": {"variables": [], "body": {"optional": {"variable": "hydra.core.ast.Expr"}}, "constraints": []}}],
+                        "typeScheme": {"variables": [], "body": {"optional": {"variable": "hydra.core.ast.Expr"}}, "constraints": []}},
+                      {
+                        "name": "spaced",
+                        "term": {
+                          "application": {
+                            "function": {"variable": "hydra.core.serialization.spaceSep"},
+                            "argument": {
+                              "application": {
+                                "function": {
+                                  "typeApplication": {"body": {"variable": "hydra.core.lib.optionals.givens"}, "type": {"variable": "hydra.core.ast.Expr"}}},
+                                "argument": {
+                                  "list": [
+                                    {"optional": {"variable": "header"}},
+                                    {"variable": "wherePart"},
+                                    {
+                                      "optional": {"application": {"function": {"variable": "hydra.rust.serde.structBodyToExpr"}, "argument": {"variable": "body"}}}}]}}}}},
+                        "typeScheme": {"variables": [], "body": {"variable": "hydra.core.ast.Expr"}, "constraints": []}},
+                      {
+                        "name": "attached",
+                        "term": {
+                          "application": {
+                            "function": {"variable": "hydra.core.serialization.noSep"},
+                            "argument": {
+                              "list": [
+                                {
+                                  "application": {
+                                    "function": {"variable": "hydra.core.serialization.spaceSep"},
+                                    "argument": {
+                                      "application": {
+                                        "function": {
+                                          "typeApplication": {"body": {"variable": "hydra.core.lib.optionals.givens"}, "type": {"variable": "hydra.core.ast.Expr"}}},
+                                        "argument": {"list": [{"optional": {"variable": "header"}}, {"variable": "wherePart"}]}}}}},
+                                {"application": {"function": {"variable": "hydra.rust.serde.structBodyToExpr"}, "argument": {"variable": "body"}}}]}}},
+                        "typeScheme": {"variables": [], "body": {"variable": "hydra.core.ast.Expr"}, "constraints": []}}],
                     "body": {
                       "application": {
                         "function": {"variable": "hydra.core.serialization.newlineSep"},
@@ -5423,17 +5795,20 @@
                                   "list": [
                                     {
                                       "application": {
-                                        "function": {"variable": "hydra.core.serialization.spaceSep"},
-                                        "argument": {
-                                          "application": {
-                                            "function": {
-                                              "typeApplication": {"body": {"variable": "hydra.core.lib.optionals.givens"}, "type": {"variable": "hydra.core.ast.Expr"}}},
-                                            "argument": {
-                                              "list": [
-                                                {"optional": {"variable": "header"}},
-                                                {"variable": "wherePart"},
-                                                {
-                                                  "optional": {"application": {"function": {"variable": "hydra.rust.serde.structBodyToExpr"}, "argument": {"variable": "body"}}}}]}}}}}]}]}}}}}}}}},
+                                        "function": {
+                                          "cases": {
+                                            "typeName": "hydra.rust.syntax.StructBody",
+                                            "cases": [
+                                              {
+                                                "name": "named",
+                                                "handler": {
+                                                  "lambda": {"parameter": "_", "domain": {"list": {"variable": "hydra.rust.syntax.StructField"}}, "body": {"variable": "spaced"}}}},
+                                              {
+                                                "name": "tuple",
+                                                "handler": {
+                                                  "lambda": {"parameter": "_", "domain": {"list": {"variable": "hydra.rust.syntax.TupleField"}}, "body": {"variable": "attached"}}}},
+                                              {"name": "unit", "handler": {"lambda": {"parameter": "_", "domain": "unit", "body": {"variable": "attached"}}}}]}},
+                                        "argument": {"variable": "body"}}}]}]}}}}}}}}},
             "annotation": {"map": [{"key": {"variable": "description"}, "value": {"literal": {"string": "Serialize a struct definition"}}}]}}}}},
     {
       "term": {
@@ -6519,6 +6894,59 @@
             "annotation": {"map": [{"key": {"variable": "description"}, "value": {"literal": {"string": "Serialize a trait associated type"}}}]}}}}},
     {
       "term": {
+        "name": "hydra.rust.serde.tupleFieldToExpr",
+        "signature": {
+          "typeParameters": [],
+          "parameters": [{"name": "arg0", "type": {"variable": "hydra.rust.syntax.TupleField"}, "isLazy": false}],
+          "result": {"type": {"variable": "hydra.core.ast.Expr"}}},
+        "body": {
+          "annotated": {
+            "body": {
+              "lambda": {
+                "parameter": "field",
+                "domain": {"variable": "hydra.rust.syntax.TupleField"},
+                "body": {
+                  "let": {
+                    "bindings": [
+                      {
+                        "name": "pubKw",
+                        "term": {
+                          "application": {
+                            "function": {
+                              "application": {
+                                "function": {
+                                  "application": {
+                                    "function": {
+                                      "typeApplication": {"body": {"variable": "hydra.core.lib.logic.ifElse"}, "type": {"optional": {"variable": "hydra.core.ast.Expr"}}}},
+                                    "argument": {
+                                      "application": {
+                                        "function": {"project": {"typeName": "hydra.rust.syntax.TupleField", "fieldName": "public"}},
+                                        "argument": {"variable": "field"}}}}},
+                                "argument": {
+                                  "optional": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"literal": {"string": "pub"}}}}}}},
+                            "argument": {"typeApplication": {"body": {"optional": null}, "type": {"variable": "hydra.core.ast.Expr"}}}}},
+                        "typeScheme": {"variables": [], "body": {"optional": {"variable": "hydra.core.ast.Expr"}}, "constraints": []}}],
+                    "body": {
+                      "application": {
+                        "function": {"variable": "hydra.core.serialization.spaceSep"},
+                        "argument": {
+                          "application": {
+                            "function": {
+                              "typeApplication": {"body": {"variable": "hydra.core.lib.optionals.givens"}, "type": {"variable": "hydra.core.ast.Expr"}}},
+                            "argument": {
+                              "list": [
+                                {"variable": "pubKw"},
+                                {
+                                  "optional": {
+                                    "application": {
+                                      "function": {"variable": "hydra.rust.serde.typeToExpr"},
+                                      "argument": {
+                                        "application": {
+                                          "function": {"project": {"typeName": "hydra.rust.syntax.TupleField", "fieldName": "type"}},
+                                          "argument": {"variable": "field"}}}}}}]}}}}}}}}},
+            "annotation": {"map": [{"key": {"variable": "description"}, "value": {"literal": {"string": "Serialize a tuple struct field"}}}]}}}}},
+    {
+      "term": {
         "name": "hydra.rust.serde.tupleIndexExprToExpr",
         "signature": {
           "typeParameters": [],
@@ -6681,7 +7109,25 @@
                                       "application": {
                                         "function": {"variable": "hydra.core.serialization.cst"},
                                         "argument": {"application": {"function": {"variable": "hydra.rust.serde.toRustDocComment"}, "argument": {"variable": "d"}}}}}]}}}}},
-                        "typeScheme": {"variables": [], "body": {"list": {"variable": "hydra.core.ast.Expr"}}, "constraints": []}}],
+                        "typeScheme": {"variables": [], "body": {"list": {"variable": "hydra.core.ast.Expr"}}, "constraints": []}},
+                      {
+                        "name": "pubKw",
+                        "term": {
+                          "application": {
+                            "function": {
+                              "application": {
+                                "function": {
+                                  "application": {
+                                    "function": {
+                                      "typeApplication": {"body": {"variable": "hydra.core.lib.logic.ifElse"}, "type": {"optional": {"variable": "hydra.core.ast.Expr"}}}},
+                                    "argument": {
+                                      "application": {
+                                        "function": {"project": {"typeName": "hydra.rust.syntax.TypeAlias", "fieldName": "public"}},
+                                        "argument": {"variable": "ta"}}}}},
+                                "argument": {
+                                  "optional": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"literal": {"string": "pub"}}}}}}},
+                            "argument": {"typeApplication": {"body": {"optional": null}, "type": {"variable": "hydra.core.ast.Expr"}}}}},
+                        "typeScheme": {"variables": [], "body": {"optional": {"variable": "hydra.core.ast.Expr"}}, "constraints": []}}],
                     "body": {
                       "application": {
                         "function": {"variable": "hydra.core.serialization.newlineSep"},
@@ -6702,18 +7148,25 @@
                                               "typeApplication": {"body": {"variable": "hydra.core.lib.optionals.givens"}, "type": {"variable": "hydra.core.ast.Expr"}}},
                                             "argument": {
                                               "list": [
+                                                {"variable": "pubKw"},
                                                 {
                                                   "optional": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"literal": {"string": "type"}}}}},
                                                 {
-                                                  "optional": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"variable": "name"}}}},
-                                                {
-                                                  "application": {"function": {"variable": "hydra.rust.serde.genericParamsToExpr"}, "argument": {"variable": "generics"}}},
+                                                  "optional": {
+                                                    "application": {
+                                                      "function": {
+                                                        "application": {"function": {"variable": "hydra.rust.serde.namedWithGenericsToExpr"}, "argument": {"variable": "name"}}},
+                                                      "argument": {"variable": "generics"}}}},
                                                 {
                                                   "optional": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"literal": {"string": "="}}}}},
                                                 {
-                                                  "optional": {"application": {"function": {"variable": "hydra.rust.serde.typeToExpr"}, "argument": {"variable": "typ"}}}},
-                                                {
-                                                  "optional": {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"literal": {"string": ";"}}}}}]}}}}}]}]}}}}}}}}},
+                                                  "optional": {
+                                                    "application": {
+                                                      "function": {"variable": "hydra.core.serialization.noSep"},
+                                                      "argument": {
+                                                        "list": [
+                                                          {"application": {"function": {"variable": "hydra.rust.serde.typeToExpr"}, "argument": {"variable": "typ"}}},
+                                                          {"application": {"function": {"variable": "hydra.core.serialization.cst"}, "argument": {"literal": {"string": ";"}}}}]}}}}]}}}}}]}]}}}}}}}}},
             "annotation": {"map": [{"key": {"variable": "description"}, "value": {"literal": {"string": "Serialize a type alias"}}}]}}}}},
     {
       "term": {

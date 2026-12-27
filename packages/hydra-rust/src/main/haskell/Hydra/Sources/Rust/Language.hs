@@ -91,6 +91,7 @@ rustLanguage = define "rustLanguage" $
     "literalVariants">: Sets.fromList $ list [
       Variants.literalVariantBinary, -- &[u8], Vec<u8>
       Variants.literalVariantBoolean, -- bool
+      Variants.literalVariantDecimal, -- hydra_rt::Decimal
       Variants.literalVariantFloat, -- f32, f64
       Variants.literalVariantInteger, -- i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, isize, usize
       Variants.literalVariantString], -- String, &str
@@ -98,6 +99,7 @@ rustLanguage = define "rustLanguage" $
       Core.floatTypeFloat32, -- f32
       Core.floatTypeFloat64], -- f64
     "integerTypes">: Sets.fromList $ list [
+      Core.integerTypeBigint, -- hydra_rt::BigInt
       Core.integerTypeInt8,   -- i8
       Core.integerTypeInt16,  -- i16
       Core.integerTypeInt32,  -- i32
@@ -139,6 +141,7 @@ rustLanguage = define "rustLanguage" $
       Variants.typeVariantAnnotated,
       Variants.typeVariantApplication,
       Variants.typeVariantEither,
+      Variants.typeVariantEffect,
       Variants.typeVariantFunction,
       Variants.typeVariantForall,
       Variants.typeVariantList,

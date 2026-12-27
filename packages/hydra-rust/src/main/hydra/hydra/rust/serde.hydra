@@ -61,10 +61,13 @@ term binaryOpToExpr = λop. serialization.cst
       gt _ = ">",
       ge _ = ">="})
 
-## Serialize a block
+## Serialize a block. Statements end in a semicolon and are separated by newlines.
 term blockToExpr = λb.
   let stmts := Block/statements b, expr := Block/expression b, stmtExprs := lists.map statementToExpr stmts, exprPart := match expr [] (λe. [expressionToExpr e]), allParts := lists.concat2 stmtExprs exprPart
-  in serialization.curlyBracesList none serialization.halfBlockStyle allParts
+  in ifElse
+    (lists.isEmpty allParts)
+    (serialization.cst "{}")
+    (serialization.curlyBlock serialization.halfBlockStyle (serialization.newlineSep allParts))
 
 ## Serialize a function call expression
 term callExprToExpr = λc.
@@ -135,9 +138,9 @@ term derivesToExpr = λderives. ifElse
 
 ## Serialize an enum definition
 term enumDefToExpr = λe.
-  let name := EnumDef/name e, generics := EnumDef/generics e, whereC := EnumDef/whereClause e, variants := EnumDef/variants e, derives := EnumDef/derives e, docC := EnumDef/doc e, derivesAttr := derivesToExpr derives, docPart := match docC [] (λd. [serialization.cst (toRustDocComment d)]), header := serialization.spaceSep
+  let name := EnumDef/name e, generics := EnumDef/generics e, whereC := EnumDef/whereClause e, variants := EnumDef/variants e, derives := EnumDef/derives e, docC := EnumDef/doc e, derivesAttr := derivesToExpr derives, docPart := match docC [] (λd. [serialization.cst (toRustDocComment d)]), pubKw := ifElse (EnumDef/public e) (given (serialization.cst "pub")) none, header := serialization.spaceSep
       (givens
-        [given (serialization.cst "enum"), given (serialization.cst name), genericParamsToExpr generics]), wherePart := match whereC none (λw. given (whereClauseToExpr w)), body := serialization.curlyBracesList
+        [pubKw, given (serialization.cst "enum"), given (namedWithGenericsToExpr name generics)]), wherePart := match whereC none (λw. given (whereClauseToExpr w)), body := serialization.curlyBracesList
       none
       serialization.halfBlockStyle
       (lists.map enumVariantToExpr variants)
@@ -159,11 +162,25 @@ term enumVariantToExpr = λv.
   let name := EnumVariant/name v, body := EnumVariant/body v, docC := EnumVariant/doc v, docPart := match docC [] (λd. [serialization.cst (toRustDocComment d)])
   in serialization.newlineSep
     (lists.concat
-      [docPart, [serialization.spaceSep [serialization.cst name, enumVariantBodyToExpr body]]])
+      [
+        docPart,
+        [
+          case EnumVariantBody body {
+            unit _ = serialization.cst name,
+            tuple _ = serialization.noSep [serialization.cst name, enumVariantBodyToExpr body],
+            struct _ = serialization.spaceSep [serialization.cst name, enumVariantBodyToExpr body]}]])
 
-## Serialize an expression path
+## Serialize a segment of an expression path, where generic arguments follow a double colon
+term exprPathSegmentToExpr = λseg.
+  let name := PathSegment/name seg, args := PathSegment/arguments seg
+  in match
+    (genericArgumentsToExpr args)
+    (serialization.cst name)
+    (λa. serialization.noSep [serialization.cst name, serialization.cst "::", a])
+
+## Serialize an expression path. Generic arguments take the turbofish form.
 term exprPathToExpr = λep.
-  let global := ExprPath/global ep, segs := ExprPath/segments ep, prefix := ifElse global "::" "", segStrs := lists.map (λs. serialization.printExpr (pathSegmentToExpr s)) segs
+  let global := ExprPath/global ep, segs := ExprPath/segments ep, prefix := ifElse global "::" "", segStrs := lists.map (λs. serialization.printExpr (exprPathSegmentToExpr s)) segs
   in serialization.cst (strings.concat2 prefix (strings.join "::" segStrs))
 
 ## Serialize a Rust expression
@@ -209,7 +226,7 @@ term expressionToExpr = λexpr. case Expression expr {
     assign a = assignExprToExpr a,
     compoundAssign c = compoundAssignExprToExpr c,
     macro m = macroInvocationToExpr m,
-    paren e = serialization.parenthesize (expressionToExpr e)}
+    paren e = serialization.parens (expressionToExpr e)}
 
 ## Serialize a field access expression
 term fieldAccessExprToExpr = λf.
@@ -426,7 +443,7 @@ term letStatementToExpr = λl.
 term literalToExpr = λlit. case Literal lit {
     integer il = integerLiteralToExpr il,
     float fl = floatLiteralToExpr fl,
-    string s = serialization.cst (printString s),
+    string s = serialization.cst (rustStringLiteral s),
     rawString s = serialization.cst (strings.concat ["r\"", s, "\""]),
     byteString bs = serialization.cst "b\"...\"",
     char c = serialization.cst (strings.concat ["'", printUint32 c, "'"]),
@@ -447,7 +464,7 @@ term macroInvocationToExpr = λm.
   let path := MacroInvocation/path m, delim := MacroInvocation/delimiter m, tokens := MacroInvocation/tokens m, pathStr := strings.join "::" path, open := case MacroDelimiter delim {paren _ = "(", bracket _ = "[", brace _ = "{"}, close := case MacroDelimiter delim {paren _ = ")", bracket _ = "]", brace _ = "}"}
   in serialization.cst (strings.concat [pathStr, "!", open, tokens, close])
 
-## Serialize a match arm
+## Serialize a match arm. The enclosing match separates the arms.
 term matchArmToExpr = λarm.
   let pat := MatchArm/pattern arm, guard := MatchArm/guard arm, body := MatchArm/body arm, guardPart := match
       guard
@@ -460,8 +477,7 @@ term matchArmToExpr = λarm.
         given (patternToExpr pat),
         guardPart,
         given (serialization.cst "=>"),
-        given (expressionToExpr body),
-        given (serialization.cst ",")])
+        given (expressionToExpr body)])
 
 ## Serialize a match expression
 term matchExprToExpr = λm.
@@ -510,11 +526,19 @@ term modDefToExpr = λm.
           serialization.cst name,
           serialization.curlyBracesList none serialization.halfBlockStyle (lists.map itemToExpr items)])
 
+## Serialize an item name followed by its generic parameters, if any
+term namedWithGenericsToExpr = λname, gps. match
+    (genericParamsToExpr gps)
+    (serialization.cst name)
+    (λg. serialization.noSep [serialization.cst name, g])
+
 ## Serialize a path segment
 term pathSegmentToExpr = λseg.
   let name := PathSegment/name seg, args := PathSegment/arguments seg
-  in serialization.spaceSep
-    (givens [given (serialization.cst name), genericArgumentsToExpr args])
+  in match
+    (genericArgumentsToExpr args)
+    (serialization.cst name)
+    (λa. serialization.noSep [serialization.cst name, a])
 
 ## Serialize a pattern
 term patternToExpr = λpat. case Pattern pat {
@@ -535,7 +559,7 @@ term patternToExpr = λpat. case Pattern pat {
     path ep = exprPathToExpr ep,
     range rp = rangePatternToExpr rp,
     rest _ = serialization.cst "..",
-    paren p = serialization.parenthesize (patternToExpr p)}
+    paren p = serialization.parens (patternToExpr p)}
 
 ## Serialize a range expression
 term rangeExprToExpr = λr.
@@ -566,6 +590,23 @@ term referenceTypeToExpr = λrt.
   in serialization.cst
     (strings.concat ["&", ltPart, mutPart, serialization.printExpr (typeToExpr t)])
 
+## A string as a double-quoted Rust literal. Rust source is UTF-8, so only quotes, backslashes and common control characters are escaped.
+term rustStringLiteral = λs.
+  let escapeChar := λc. ifElse
+        (equal c 34:int32)
+        "\\\""
+        (ifElse
+          (equal c 92:int32)
+          "\\\\"
+          (ifElse
+            (equal c 10:int32)
+            "\\n"
+            (ifElse
+              (equal c 13:int32)
+              "\\r"
+              (ifElse (equal c 9:int32) "\\t" (strings.fromList (lists.singleton c))))))
+  in strings.concat ["\"", strings.concat (lists.map escapeChar (strings.toList s)), "\""]
+
 ## Serialize a statement
 term statementToExpr = λstmt. case Statement stmt {
     let l = letStatementToExpr l,
@@ -593,21 +634,22 @@ term structBodyToExpr = λbody. case StructBody body {
         none
         serialization.halfBlockStyle
         (lists.map structFieldToExpr fields),
-    tuple fields = serialization.spaceSep
-        [serialization.parenListAdaptive (lists.map (λf. typeToExpr (TupleField/type f)) fields), serialization.cst ";"],
+    tuple fields = serialization.noSep
+        [serialization.parenListAdaptive (lists.map tupleFieldToExpr fields), serialization.cst ";"],
     unit _ = serialization.cst ";"}
 
 ## Serialize a struct definition
 term structDefToExpr = λs.
-  let name := StructDef/name s, generics := StructDef/generics s, whereC := StructDef/whereClause s, body := StructDef/body s, derives := StructDef/derives s, docC := StructDef/doc s, derivesAttr := derivesToExpr derives, docPart := match docC [] (λd. [serialization.cst (toRustDocComment d)]), header := serialization.spaceSep
+  let name := StructDef/name s, generics := StructDef/generics s, whereC := StructDef/whereClause s, body := StructDef/body s, derives := StructDef/derives s, docC := StructDef/doc s, derivesAttr := derivesToExpr derives, docPart := match docC [] (λd. [serialization.cst (toRustDocComment d)]), pubKw := ifElse (StructDef/public s) (given (serialization.cst "pub")) none, header := serialization.spaceSep
       (givens
-        [given (serialization.cst "struct"), given (serialization.cst name), genericParamsToExpr generics]), wherePart := match whereC none (λw. given (whereClauseToExpr w))
+        [pubKw, given (serialization.cst "struct"), given (namedWithGenericsToExpr name generics)]), wherePart := match whereC none (λw. given (whereClauseToExpr w)), spaced := serialization.spaceSep (givens [given header, wherePart, given (structBodyToExpr body)]), attached := serialization.noSep
+      [serialization.spaceSep (givens [given header, wherePart]), structBodyToExpr body]
   in serialization.newlineSep
     (lists.concat
       [
         docPart,
         match derivesAttr [] (λd. [d]),
-        [serialization.spaceSep (givens [given header, wherePart, given (structBodyToExpr body)])]])
+        [case StructBody body {named _ = spaced, tuple _ = attached, unit _ = attached}]])
 
 ## Serialize a struct literal expression
 term structExprToExpr = λs.
@@ -709,6 +751,11 @@ term traitTypeToExpr = λt.
     (givens
       [given (serialization.cst "type"), given (serialization.cst name), boundsPart, defPart, given (serialization.cst ";")])
 
+## Serialize a tuple struct field
+term tupleFieldToExpr = λfield.
+  let pubKw := ifElse (TupleField/public field) (given (serialization.cst "pub")) none
+  in serialization.spaceSep (givens [pubKw, given (typeToExpr (TupleField/type field))])
+
 ## Serialize a tuple index expression
 term tupleIndexExprToExpr = λt.
   let tuple := TupleIndexExpr/tuple t, idx := TupleIndexExpr/index t
@@ -723,7 +770,7 @@ term tupleStructPatternToExpr = λtsp.
 
 ## Serialize a type alias
 term typeAliasToExpr = λta.
-  let name := TypeAlias/name ta, generics := TypeAlias/generics ta, typ := TypeAlias/type ta, docC := TypeAlias/doc ta, docPart := match docC [] (λd. [serialization.cst (toRustDocComment d)])
+  let name := TypeAlias/name ta, generics := TypeAlias/generics ta, typ := TypeAlias/type ta, docC := TypeAlias/doc ta, docPart := match docC [] (λd. [serialization.cst (toRustDocComment d)]), pubKw := ifElse (TypeAlias/public ta) (given (serialization.cst "pub")) none
   in serialization.newlineSep
     (lists.concat
       [
@@ -732,12 +779,11 @@ term typeAliasToExpr = λta.
           serialization.spaceSep
             (givens
               [
+                pubKw,
                 given (serialization.cst "type"),
-                given (serialization.cst name),
-                genericParamsToExpr generics,
+                given (namedWithGenericsToExpr name generics),
                 given (serialization.cst "="),
-                given (typeToExpr typ),
-                given (serialization.cst ";")])]])
+                given (serialization.noSep [typeToExpr typ, serialization.cst ";"])])]])
 
 ## Serialize a type ascription expression
 term typeAscriptionExprToExpr = λt.

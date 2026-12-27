@@ -1,0 +1,9 @@
+module sample
+import hydra.core.lib.math
+
+term double = λx. mul x 2
+term main = double 21
+
+# ---- Tests ----
+
+term testDouble = (main, 42)

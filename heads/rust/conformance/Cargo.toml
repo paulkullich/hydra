@@ -1,0 +1,22 @@
+[package]
+name = "hydra-conformance"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+hydra-kernel-tests = { path = "../../../dist/rust/hydra-kernel-tests" }
+hydra-kernel = { path = "../../../dist/rust/hydra-kernel" }
+hydra-rt = { path = "../../../overlay/rust/hydra-rt" }
+hydra-frontend = { path = "../core/frontend" }
+hydra-native = { path = "../core/native" }
+hydra-wire = { path = "../core/contracts" }
+serde_json = { version="1", features=["preserve_order","unbounded_depth"] }
+serde = "1"
+regex = "1"
+hydra-test-rt = { path = "../../../overlay/rust/hydra-test-rt" }
+
+[profile.dev]
+debug = 0

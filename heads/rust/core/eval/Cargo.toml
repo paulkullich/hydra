@@ -1,0 +1,12 @@
+[package]
+name = "hydra-eval"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+hydra-wire = { path = "../contracts" }
+
+[dev-dependencies]
+hydra-frontend = { path = "../frontend" }
+serde_json = "1"

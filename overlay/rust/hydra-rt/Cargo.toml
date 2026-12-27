@@ -1,0 +1,11 @@
+[package]
+name = "hydra-rt"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Hand-written runtime foundation types for generated Hydra Rust code"
+publish = false
+
+[dependencies]
+
+regex = "1"

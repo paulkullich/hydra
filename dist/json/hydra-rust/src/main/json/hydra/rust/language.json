@@ -29,6 +29,7 @@
                           "list": [
                             {"inject": {"typeName": "hydra.core.variants.LiteralVariant", "field": {"name": "binary", "term": "unit"}}},
                             {"inject": {"typeName": "hydra.core.variants.LiteralVariant", "field": {"name": "boolean", "term": "unit"}}},
+                            {"inject": {"typeName": "hydra.core.variants.LiteralVariant", "field": {"name": "decimal", "term": "unit"}}},
                             {"inject": {"typeName": "hydra.core.variants.LiteralVariant", "field": {"name": "float", "term": "unit"}}},
                             {"inject": {"typeName": "hydra.core.variants.LiteralVariant", "field": {"name": "integer", "term": "unit"}}},
                             {"inject": {"typeName": "hydra.core.variants.LiteralVariant", "field": {"name": "string", "term": "unit"}}}]}}},
@@ -52,6 +53,7 @@
                           "typeApplication": {"body": {"variable": "hydra.core.lib.sets.fromList"}, "type": {"variable": "hydra.core.model.IntegerType"}}},
                         "argument": {
                           "list": [
+                            {"inject": {"typeName": "hydra.core.model.IntegerType", "field": {"name": "bigint", "term": "unit"}}},
                             {"inject": {"typeName": "hydra.core.model.IntegerType", "field": {"name": "int8", "term": "unit"}}},
                             {"inject": {"typeName": "hydra.core.model.IntegerType", "field": {"name": "int16", "term": "unit"}}},
                             {"inject": {"typeName": "hydra.core.model.IntegerType", "field": {"name": "int32", "term": "unit"}}},
@@ -102,6 +104,7 @@
                             {"inject": {"typeName": "hydra.core.variants.TypeVariant", "field": {"name": "annotated", "term": "unit"}}},
                             {"inject": {"typeName": "hydra.core.variants.TypeVariant", "field": {"name": "application", "term": "unit"}}},
                             {"inject": {"typeName": "hydra.core.variants.TypeVariant", "field": {"name": "either", "term": "unit"}}},
+                            {"inject": {"typeName": "hydra.core.variants.TypeVariant", "field": {"name": "effect", "term": "unit"}}},
                             {"inject": {"typeName": "hydra.core.variants.TypeVariant", "field": {"name": "function", "term": "unit"}}},
                             {"inject": {"typeName": "hydra.core.variants.TypeVariant", "field": {"name": "forall", "term": "unit"}}},
                             {"inject": {"typeName": "hydra.core.variants.TypeVariant", "field": {"name": "list", "term": "unit"}}},

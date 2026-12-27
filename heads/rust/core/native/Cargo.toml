@@ -1,0 +1,15 @@
+[package]
+name = "hydra-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+hydra-wire = { path = "../contracts" }
+hydra-eval = { path = "../eval" }
+serde_json = "1"
+libloading = "=0.8.9"
+tempfile = "3"
+
+[dev-dependencies]
+hydra-frontend = { path = "../frontend" }
