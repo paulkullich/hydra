@@ -146,6 +146,7 @@ fn reflect_term(e: &E, schemas: &Map<String, Schema>) -> R<V> {
             match v {
                 V::Text(_) => arm("Literal", "string", v.clone()),
                 V::Bool(_) => arm("Literal", "boolean", v.clone()),
+                V::Float64(_) => arm("Literal", "float", arm("FloatValue", "float64", v.clone())),
                 V::Int32(_) | V::Int64(_) | V::Bigint(_) => arm(
                     "Literal",
                     "integer",
@@ -447,5 +448,23 @@ impl<'a> Reflector<'a> {
                 ],
             )
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reflect_binary64_without_rounding() {
+        let n = V::Float64(hydra_wire::Float64::new(2.5).unwrap());
+        assert_eq!(
+            reflect_term(&E::Lit(n.clone()), &Map::new()).unwrap(),
+            arm(
+                "Term",
+                "literal",
+                arm("Literal", "float", arm("FloatValue", "float64", n))
+            )
+        );
     }
 }

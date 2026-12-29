@@ -182,7 +182,7 @@ impl Engine {
 fn fault(e: Fault) -> Error {
     match e {
         Fault::Pin => Error::Digest,
-        Fault::Limit => Error::Limit,
+        Fault::Limit | Fault::LimitExceeded(..) => Error::Limit,
         Fault::Type => Error::Value,
         Fault::Unsupported(_) => Error::Unsupported,
         Fault::Cycle => Error::Fault,

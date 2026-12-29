@@ -18,6 +18,22 @@ impl Drop for RestoreDepth {
 // Runtime call chains can traverse several checked definitions even when
 // every expression and value is shallow. Bound calls separately from data.
 const CALL_DEPTH: u32 = 128;
+const LOADER_DEPTH: u32 = 1024;
+thread_local! { static LOCAL_CALLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+struct RestoreCalls(bool);
+impl Drop for RestoreCalls {
+    fn drop(&mut self) {
+        LOCAL_CALLS.set(self.0);
+    }
+}
+
+fn exhausted(kind: Limit, maximum: u64) -> Fault {
+    if LOCAL_CALLS.get() {
+        Fault::LimitExceeded(kind, maximum)
+    } else {
+        Fault::Limit
+    }
+}
 
 fn library(name: &str) -> Option<&'static str> {
     match name {
@@ -67,6 +83,7 @@ pub enum Fault {
     Unsupported(String),
     Type,
     Limit,
+    LimitExceeded(Limit, u64),
     Cycle,
 }
 type Result<T> = std::result::Result<T, Fault>;
@@ -76,14 +93,19 @@ type Result<T> = std::result::Result<T, Fault>;
 pub struct Usage {
     pub peak_bytes: usize,
     pub fuel_used: u64,
+    pub peak_calls: u32,
+    pub peak_stack_span: usize,
     pub limit: Option<Limit>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Limit {
     Space,
     Fuel,
     Depth,
+    ValueDepth,
+    ExpressionDepth,
+    Instructions,
     Arguments,
 }
 type Id = usize;
@@ -505,8 +527,11 @@ struct Compiler {
 }
 impl Compiler {
     fn lower(&mut self, e: &Expr, depth: u32) -> Result<Id> {
-        if depth == 0 || self.code.len() > 100_000 {
-            return Err(Fault::Limit);
+        if depth == 0 {
+            return Err(exhausted(Limit::ExpressionDepth, CALL_DEPTH.into()));
+        }
+        if self.code.len() > 100_000 {
+            return Err(exhausted(Limit::Instructions, 100_000));
         }
         let d = depth - 1;
         let instr = match e {
@@ -616,8 +641,12 @@ impl Compiler {
     }
 }
 fn supported(x: &Value, depth: u32) -> Result<()> {
+    supported_at(x, depth, depth)
+}
+fn supported_at(x: &Value, depth: u32, maximum: u32) -> Result<()> {
+    let supported = |v: &Value, d| supported_at(v, d, maximum);
     if depth == 0 {
-        return Err(Fault::Limit);
+        return Err(exhausted(Limit::ValueDepth, maximum.into()));
     }
     match x {
         Value::Optional(_) => Err(Fault::Unsupported("optional".into())),
@@ -799,7 +828,7 @@ impl Program {
         let out = self.invoke(name, prefix, MAX_FUEL, scalar, &mut usage, |rt, f| {
             rt.table_budget(count, 32);
             let input = rt.input(tables)?;
-            let result = rt.apply(f, input, CALL_DEPTH)?;
+            let result = rt.apply(f, input, rt.call_depth)?;
             rt.output(&result, MAX_DEPTH)
         });
         if matches!(out, Err(Fault::Limit)) {
@@ -912,14 +941,13 @@ impl Program {
         let _guard = RestoreDepth(NODE_DEPTH.replace(TREE));
         let mut usage = Usage::default();
         let result = self.invoke(name, &[], MAX_FUEL, None, &mut usage, |rt, mut f| {
-            rt.table_budget(512 * 32, 32);
             for x in args {
                 supported(x, TREE)?;
                 if !x.valid() {
                     return Err(Fault::Type);
                 }
                 let arg = rt.input(x)?;
-                f = rt.apply(f, arg, 1024)?;
+                f = rt.apply(f, arg, LOADER_DEPTH)?;
             }
             rt.output(&f, TREE)
         });
@@ -1110,11 +1138,11 @@ impl Program {
     ) -> Result<T> {
         if fuel == 0 || fuel > MAX_FUEL {
             usage.limit = Some(Limit::Fuel);
-            return Err(Fault::Limit);
+            return Err(exhausted(Limit::Fuel, MAX_FUEL));
         }
         if args.len() > MAX_CALLS {
             usage.limit = Some(Limit::Arguments);
-            return Err(Fault::Limit);
+            return Err(exhausted(Limit::Arguments, MAX_CALLS as u64));
         }
         let slot = *self
             .entries
@@ -1145,17 +1173,27 @@ impl Program {
             frames: vec![Frame::scope(0, &self.globals)],
             pinned: 1,
             fuel,
+            fuel_limit: fuel,
             ..Machine::boundary(usage)
         };
         let answer = (|| {
-            let mut result = rt.force(0, slot, CALL_DEPTH)?;
+            // A nullary compiler pass can do all its work while forcing the
+            // entry. Apply the local AST budget before forcing it, once.
+            let depth = if NODE_DEPTH.get() > MAX_DEPTH {
+                rt.table_budget(512 * 32, 32);
+                LOADER_DEPTH
+            } else { rt.call_depth };
+            let mut result = rt.force(0, slot, depth)?;
             for x in args {
                 let arg = rt.input(x)?;
-                result = rt.apply(result, arg, CALL_DEPTH)?
+                result = rt.apply(result, arg, rt.call_depth)?
             }
             finish(&mut rt, result)
         })();
-        rt.usage.fuel_used = fuel + rt.extra as u64 * MAX_FUEL - rt.fuel;
+        rt.usage.fuel_used = rt.fuel_limit - rt.fuel;
+        if let Err(Fault::LimitExceeded(kind, _)) = &answer {
+            rt.usage.limit = Some(*kind);
+        }
         answer
     }
 }
@@ -1169,6 +1207,18 @@ pub struct Suspension<'a> {
 }
 
 impl Program {
+    /// Opt in only on a dedicated large-stack loader thread. This does
+    /// not grant additional fuel, value depth or space to ordinary calls.
+    pub fn with_local_calls<T>(f: impl FnOnce() -> T) -> T {
+        let _restore = RestoreCalls(LOCAL_CALLS.replace(true));
+        f()
+    }
+    /// Local compilation may carry whole syntax trees across a suspension.
+    /// Restore wire limits even if the compiler exits early.
+    pub fn with_compiler_budget<T>(f:impl FnOnce()->T)->T{
+        let _guard=RestoreDepth(NODE_DEPTH.replace(384));
+        f()
+    }
     pub fn suspend<'a>(&'a self, name: &str, usage: &'a mut Usage) -> Result<Suspension<'a>> {
         let slot = *self
             .entries
@@ -1180,7 +1230,8 @@ impl Program {
             pinned: 1,
             ..Machine::boundary(usage)
         };
-        let value = rt.force(0, slot, CALL_DEPTH)?;
+        if NODE_DEPTH.get()>MAX_DEPTH { rt.table_budget(512 * 32, 32); }
+        let value = rt.force(0, slot, rt.call_depth)?;
         Ok(Suspension {
             rt,
             value,
@@ -1189,6 +1240,10 @@ impl Program {
     }
 }
 impl<'a> Suspension<'a> {
+    /// Cumulative usage and the current fuel and byte ceilings.
+    pub fn usage(&self) -> (&Usage, u64, usize) {
+        (self.rt.usage, self.rt.fuel_limit, (1 + self.rt.extra) * MAX_BYTES)
+    }
     pub fn variant(&self) -> Result<(&str, &str)> {
         let Item::Union(n, k, _) = &*self.value else {
             return Err(Fault::Type);
@@ -1202,7 +1257,7 @@ impl<'a> Suspension<'a> {
         if n != ty || k != tag {
             return Err(Fault::Type);
         }
-        self.rt.output(v, MAX_DEPTH)
+        self.rt.output(v, NODE_DEPTH.get())
     }
     pub fn request(
         &mut self,
@@ -1222,7 +1277,7 @@ impl<'a> Suspension<'a> {
                 }
                 self.next = Some(x.clone());
             } else {
-                fields.insert(key.clone(), self.rt.output(x, MAX_DEPTH)?);
+                fields.insert(key.clone(), self.rt.output(x, NODE_DEPTH.get())?);
             }
         }
         if self.next.is_none() {
@@ -1232,7 +1287,7 @@ impl<'a> Suspension<'a> {
     }
     pub fn resume(mut self, answer: &Value) -> Result<Self> {
         let f = self.next.take().ok_or(Fault::Type)?;
-        supported(answer, MAX_DEPTH)?;
+        supported(answer, NODE_DEPTH.get())?;
         if !answer.valid() {
             return Err(Fault::Type);
         }
@@ -1247,16 +1302,10 @@ impl<'a> Suspension<'a> {
                     }
                 })
                 .sum::<usize>();
-            let extra = rows.div_ceil(512).clamp(1, 32) - 1;
-            if extra > self.rt.extra {
-                let delta = extra - self.rt.extra;
-                self.rt.room += delta * MAX_BYTES;
-                self.rt.fuel += delta as u64 * MAX_FUEL;
-                self.rt.extra = extra;
-            }
+            self.rt.table_budget(rows, 32);
         }
         let x = self.rt.input(answer)?;
-        self.value = self.rt.apply(f, x, CALL_DEPTH)?;
+        self.value = self.rt.apply(f, x, self.rt.call_depth)?;
         Ok(self)
     }
 }
@@ -1309,7 +1358,7 @@ impl V {
             Item::Scalar(_) => {}
         }
         if depth > NODE_DEPTH.get() {
-            return Err(Fault::Limit);
+            return Err(exhausted(Limit::ValueDepth, NODE_DEPTH.get().into()));
         }
         Ok(Self(Rc::new(Node {
             item,
@@ -1386,19 +1435,19 @@ impl Machine<'_> {
     fn with_state(&mut self, f: V, state: &V, args: &[Value]) -> Result<V> {
         if args.len() >= MAX_CALLS {
             self.usage.limit = Some(Limit::Arguments);
-            return Err(Fault::Limit);
+            return Err(exhausted(Limit::Arguments, (MAX_CALLS - 1) as u64));
         }
         if state.0.keep != 0 {
             return Err(Fault::Limit);
         }
-        let mut value = self.apply(f, state.clone(), CALL_DEPTH)?;
+        let mut value = self.apply(f, state.clone(), self.call_depth)?;
         for x in args {
             supported(x, MAX_DEPTH)?;
             if !x.valid() {
                 return Err(Fault::Type);
             }
             let arg = self.input(x)?;
-            value = self.apply(value, arg, CALL_DEPTH)?;
+            value = self.apply(value, arg, self.call_depth)?;
         }
         Ok(value)
     }
@@ -1511,6 +1560,9 @@ struct Machine<'a> {
     memo: BTreeMap<Id, BTreeMap<String, V>>,
     memo_bytes: usize,
     fuel: u64,
+    fuel_limit: u64,
+    call_depth: u32,
+    stack_origin: usize,
     room: usize,
     extra: usize,
     usage: &'a mut Usage,
@@ -1526,6 +1578,9 @@ impl<'a> Machine<'a> {
             memo: BTreeMap::new(),
             memo_bytes: 0,
             fuel: MAX_FUEL,
+            fuel_limit: MAX_FUEL,
+            call_depth: if LOCAL_CALLS.get() { LOADER_DEPTH } else { CALL_DEPTH },
+            stack_origin: std::ptr::addr_of!(usage) as usize,
             room: MAX_BYTES,
             extra: 0,
             usage,
@@ -1534,9 +1589,12 @@ impl<'a> Machine<'a> {
 }
 impl Machine<'_> {
     fn table_budget(&mut self, rows: usize, maximum: usize) {
-        self.extra = rows.div_ceil(512).clamp(1, maximum) - 1;
-        self.room += self.extra * MAX_BYTES;
-        self.fuel += self.extra as u64 * MAX_FUEL;
+        let extra = rows.div_ceil(512).clamp(1, maximum) - 1;
+        let delta = extra.saturating_sub(self.extra);
+        self.extra += delta;
+        self.room += delta * MAX_BYTES;
+        self.fuel += delta as u64 * MAX_FUEL;
+        self.fuel_limit += delta as u64 * MAX_FUEL;
     }
 
     fn charge(&mut self, n: usize) -> Result<()> {
@@ -1545,16 +1603,30 @@ impl Machine<'_> {
         self.usage.peak_bytes = self.usage.peak_bytes.max(needed);
         self.room = self.room.checked_sub(n).ok_or_else(|| {
             self.usage.limit = Some(Limit::Space);
-            Fault::Limit
+            exhausted(Limit::Space, ((1 + self.extra) * MAX_BYTES) as u64)
         })?;
         Ok(())
     }
-    fn tick(&mut self, d: u32) -> Result<u32> {
-        self.fuel = self.fuel.checked_sub(1).ok_or_else(|| {
+    fn spend(&mut self, cost: u64) -> Result<()> {
+        self.fuel = self.fuel.checked_sub(cost).ok_or_else(|| {
             self.usage.limit = Some(Limit::Fuel);
-            Fault::Limit
+            exhausted(Limit::Fuel, self.fuel_limit)
         })?;
-        d.checked_sub(1).ok_or(Fault::Limit)
+        self.usage.fuel_used = self.fuel_limit - self.fuel;
+        Ok(())
+    }
+    fn tick(&mut self, d: u32) -> Result<u32> {
+        self.spend(1)?;
+        let depth = self.call_depth.saturating_sub(d) + 1;
+        if depth > self.usage.peak_calls && d != 0 {
+            self.usage.peak_calls = depth;
+            let span = (std::ptr::addr_of!(d) as usize).abs_diff(self.stack_origin);
+            self.usage.peak_stack_span = self.usage.peak_stack_span.max(span);
+        }
+        d.checked_sub(1).ok_or_else(|| {
+            self.usage.limit = Some(Limit::Depth);
+            exhausted(Limit::Depth, self.call_depth.into())
+        })
     }
     fn force(&mut self, env: Id, slot: usize, d: u32) -> Result<V> {
         let id = match &self.frames[env].slots[slot] {
@@ -1904,7 +1976,7 @@ impl Machine<'_> {
                         let Item::Scalar(Value::Int64(n)) = &*x else {
                             return Err(Fault::Type);
                         };
-                        self.fuel = self.fuel.checked_sub(cost).ok_or(Fault::Limit)?;
+                        self.spend(cost)?;
                         return V::new(Item::Scalar(Value::Int64(
                             kernels
                                 .run(slot, n.parse().map_err(|_| Fault::Type)?)
@@ -2873,6 +2945,14 @@ impl Machine<'_> {
             }
             Add | Sub | Mul => {
                 let value = match (&**a, &*args[1]) {
+                    (Item::Scalar(Value::Float64(x)), Item::Scalar(Value::Float64(y))) => {
+                        let result = match op {
+                            Add => x.get() + y.get(),
+                            Mul => x.get() * y.get(),
+                            _ => x.get() - y.get(),
+                        };
+                        Value::Float64(Float64::new(result).ok_or(Fault::Limit)?)
+                    }
                     (Item::Scalar(Value::Bigint(x)), Item::Scalar(Value::Bigint(y))) => {
                         let x = x.parse::<i128>().map_err(|_| Fault::Limit)?;
                         let y = y.parse::<i128>().map_err(|_| Fault::Limit)?;
@@ -3025,7 +3105,7 @@ impl Machine<'_> {
         }
     }
     fn input(&mut self, x: &Value) -> Result<V> {
-        self.tick(MAX_DEPTH)?;
+        self.spend(1)?;
         self.charge(32)?;
         let mut bytes = 32;
         let item = match x {
@@ -3085,7 +3165,14 @@ impl Machine<'_> {
         self.charged_value(item, bytes)
     }
     fn output(&mut self, x: &V, depth: u32) -> Result<Value> {
-        let d = self.tick(depth)?;
+        self.output_at(x, depth, depth)
+    }
+    fn output_at(&mut self, x: &V, depth: u32, maximum: u32) -> Result<Value> {
+        self.spend(1)?;
+        let d = depth.checked_sub(1).ok_or_else(|| {
+            self.usage.limit = Some(Limit::ValueDepth);
+            exhausted(Limit::ValueDepth, maximum.into())
+        })?;
         self.charge(32)?;
         Ok(match &**x {
             Item::Index(index) => {
@@ -3093,7 +3180,7 @@ impl Machine<'_> {
                 let mut entries = Vec::with_capacity(index.len());
                 for (k, v) in index {
                     self.charge(k.cost())?;
-                    entries.push((self.output(&k.value()?, d)?, self.output(v, d)?));
+                    entries.push((self.output_at(&k.value()?, d, maximum)?, self.output_at(v, d, maximum)?));
                 }
                 Value::Map(entries)
             }
@@ -3102,7 +3189,7 @@ impl Machine<'_> {
                 Value::Set(
                     index
                         .values()
-                        .map(|v| self.output(v, d))
+                        .map(|v| self.output_at(v, d, maximum))
                         .collect::<Result<_>>()?,
                 )
             }
@@ -3114,13 +3201,16 @@ impl Machine<'_> {
                 v.clone()
             }
             Item::Pair(a, b) => {
-                Value::Pair(Box::new(self.output(a, d)?), Box::new(self.output(b, d)?))
+                Value::Pair(
+                    Box::new(self.output_at(a, d, maximum)?),
+                    Box::new(self.output_at(b, d, maximum)?),
+                )
             }
             Item::List(xs) => {
                 self.charge(8 * xs.len())?;
                 Value::List(
                     xs.iter()
-                        .map(|v| self.output(v, d))
+                        .map(|v| self.output_at(v, d, maximum))
                         .collect::<Result<_>>()?,
                 )
             }
@@ -3132,17 +3222,17 @@ impl Machine<'_> {
                     .zip(m)
                     .map(|(k, v)| {
                         self.charge(k.len())?;
-                        Ok((k.clone(), self.output(v, d)?))
+                        Ok((k.clone(), self.output_at(v, d, maximum)?))
                     })
                     .collect::<Result<_>>()?;
                 Value::Record(layout.name.clone(), fields)
             }
             Item::Union(n, k, v) => {
                 self.charge(n.len() + k.len())?;
-                Value::Union(n.clone(), k.clone(), Box::new(self.output(v, d)?))
+                Value::Union(n.clone(), k.clone(), Box::new(self.output_at(v, d, maximum)?))
             }
             Item::Either(ok, v) => {
-                let b = Box::new(self.output(v, d)?);
+                let b = Box::new(self.output_at(v, d, maximum)?);
                 if *ok { Value::Right(b) } else { Value::Left(b) }
             }
             _ => return Err(Fault::Type),

@@ -71,7 +71,7 @@ pub fn scheme(name: &str) -> Option<&'static str> {
         "sets.size" => "set<a>→int32",
         "eithers.bimap" => "(a→c)→(b→d)→either<a,b>→either<c,d>",
         "optionals.apply" => "optional<a→b>→optional<a>→optional<b>",
-        "math.add" | "math.sub" | "math.mul" => "n→n→n",
+        "math.add" | "math.sub" | "math.mul" => "r→r→r",
         "math.abs" => "r→r",
         "math.negate" => "n→n",
         "math.addFloat64" | "math.subFloat64" | "math.mulFloat64" | "math.divide" | "math.pow" => {
