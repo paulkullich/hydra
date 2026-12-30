@@ -1204,6 +1204,7 @@ pub struct Suspension<'a> {
     rt: Machine<'a>,
     value: V,
     next: Option<V>,
+    previous_table: Option<V>,
 }
 
 impl Program {
@@ -1236,6 +1237,7 @@ impl Program {
             rt,
             value,
             next: None,
+            previous_table: None,
         })
     }
 }
@@ -1304,7 +1306,19 @@ impl<'a> Suspension<'a> {
                 .sum::<usize>();
             self.rt.table_budget(rows, 32);
         }
-        let x = self.rt.input(answer)?;
+        // Only the local compiler passes entire versions of tables through
+        // multiple effects. Keep one charged input within this invocation.
+        // Small unrelated replies do not evict it. No cross-request cache.
+        let table = NODE_DEPTH.get() > MAX_DEPTH
+            && matches!(answer, Value::Record(_, fields) if !fields.is_empty()
+                && fields.values().all(|v| matches!(v, Value::Map(_))));
+        let x = if table {
+            let x = self.rt.input_with_previous(answer, self.previous_table.as_ref())?;
+            self.previous_table = Some(x.clone());
+            x
+        } else {
+            self.rt.input(answer)?
+        };
         self.value = self.rt.apply(f, x, self.rt.call_depth)?;
         Ok(self)
     }
@@ -1338,6 +1352,39 @@ impl std::ops::Deref for V {
     }
 }
 impl V {
+    // Exact comparison with an already validated input. Count every node
+    // as input() would. Compare nested keys in validated order, including
+    // their types. Never reuse on a key or pointer match alone.
+    fn matches_input(&self, x: &Value, nodes: &mut u64) -> bool {
+        *nodes += 1;
+        match (&**self, x) {
+            (Item::Scalar(a), b) => a == b,
+            (Item::Index(xs), Value::Map(ys)) => xs.len() == ys.len()
+                && xs.iter().zip(ys).all(|((k, a), (j, b))| {
+                    k.value().is_ok_and(|key| key.matches_input(j, nodes))
+                        && a.matches_input(b, nodes)
+                }),
+            (Item::Set(xs), Value::Set(ys)) => xs.len() == ys.len()
+                && xs.values().zip(ys).all(|(a, b)| a.matches_input(b, nodes)),
+            (Item::Pair(a, b), Value::Pair(c, d)) => {
+                a.matches_input(c, nodes) && b.matches_input(d, nodes)
+            }
+            (Item::List(xs), Value::List(ys)) => xs.len() == ys.len()
+                && xs.iter().zip(ys).all(|(a, b)| a.matches_input(b, nodes)),
+            (Item::Record(layout, xs), Value::Record(name, ys)) => {
+                layout.name == *name && layout.fields.iter().eq(ys.keys())
+                    && xs.iter().zip(ys.values()).all(|(a, b)| a.matches_input(b, nodes))
+            }
+            (Item::Union(n, k, v), Value::Union(m, j, w)) => {
+                n == m && k == j && v.matches_input(w, nodes)
+            }
+            (Item::Either(false, a), Value::Left(b)) | (Item::Either(true, a), Value::Right(b)) => {
+                a.matches_input(b, nodes)
+            }
+            _ => false,
+        }
+    }
+
     fn new(item: Item) -> Result<Self> {
         let mut keep = 0;
         let mut depth = 1;
@@ -1551,6 +1598,39 @@ impl Frame {
         }
     }
 }
+#[cfg(test)]
+#[test]
+fn shared_inputs_keep_only_equal_rows_and_charge_fuel() {
+    let mut usage = Usage::default();
+    let mut rt = Machine::boundary(&mut usage);
+    let row = |n| Value::Record("Row".into(), BTreeMap::from([
+        ("constraints".into(), Value::Map(vec![(
+            Value::Text("name".into()), Value::Set(vec![Value::Int32(2)])
+        )])),
+        ("data".into(), Value::List(vec![Value::Int32(n)])),
+    ]));
+    let rows = |entries: &[(i32, i32)]| Value::Map(entries.iter()
+        .map(|&(k, n)| (Value::Int32(k), row(n))).collect());
+    let old = rt.input(&rows(&[(1, 10), (2, 20), (3, 30)])).unwrap();
+    let new = rows(&[(2, 20), (3, 31), (4, 40)]);
+    let start = rt.fuel;
+    let v = rt.input_with_previous(&new, Some(&old)).unwrap();
+    let cost = start - rt.fuel;
+    let start = rt.fuel;
+    rt.input(&new).unwrap();
+    assert_eq!(cost, start - rt.fuel);
+    assert_eq!(rt.output(&v, MAX_DEPTH).unwrap(), new);
+    let (Item::Index(a), Item::Index(b)) = (&*old, &*v) else { panic!() };
+    assert!(Rc::ptr_eq(&a.values().nth(1).unwrap().0, &b.values().next().unwrap().0));
+    let duplicate = rows(&[(2, 20), (2, 20)]);
+    assert!(matches!(rt.input_with_previous(&duplicate, Some(&v)), Err(Fault::Type)));
+    let mut malformed = rows(&[(2, 20)]);
+    let Value::Map(entries) = &mut malformed else { panic!() };
+    let Value::Record(_, fields) = &mut entries[0].1 else { panic!() };
+    fields.insert("constraints".into(), Value::Set(vec![Value::Int32(2), Value::Int32(1)]));
+    assert!(matches!(rt.input_with_previous(&malformed, Some(&v)), Err(Fault::Type)));
+}
+
 struct Machine<'a> {
     scalar: Option<Kernels<'a, Id>>,
     code: &'a [Code],
@@ -3105,6 +3185,9 @@ impl Machine<'_> {
         }
     }
     fn input(&mut self, x: &Value) -> Result<V> {
+        self.input_with_previous(x, None)
+    }
+    fn input_with_previous(&mut self, x: &Value, previous: Option<&V>) -> Result<V> {
         self.spend(1)?;
         self.charge(32)?;
         let mut bytes = 32;
@@ -3117,7 +3200,17 @@ impl Machine<'_> {
                     if index.last_key_value().is_some_and(|(last, _)| last >= &key) {
                         return Err(Fault::Type);
                     }
-                    index.insert(key, self.input(v)?);
+                    let mut nodes = 0;
+                    let row = if let Some(Item::Index(old)) = previous.map(|v| &**v)
+                        && let Some(prior) = old.get(&key)
+                        && prior.matches_input(v, &mut nodes)
+                    {
+                        self.spend(nodes)?;
+                        prior.clone()
+                    } else {
+                        self.input(v)?
+                    };
+                    index.insert(key, row);
                 }
                 Item::Index(index)
             }
@@ -3143,7 +3236,14 @@ impl Machine<'_> {
                 let storage = n.len() + m.len() * 96 + m.keys().map(String::len).sum::<usize>();
                 bytes += storage;
                 self.charge(storage)?;
-                let fields = m.values().map(|v| self.input(v)).collect::<Result<_>>()?;
+                let prior = match previous.map(|v| &**v) {
+                    Some(Item::Record(layout, values))
+                        if layout.name == *n && layout.fields.iter().eq(m.keys()) => Some(values),
+                    _ => None,
+                };
+                let fields = m.values().enumerate()
+                    .map(|(i, v)| self.input_with_previous(v, prior.map(|xs| &xs[i])))
+                    .collect::<Result<_>>()?;
                 Item::Record(Layout::from_fields(n, m), fields)
             }
             Value::Union(n, k, v) => {
