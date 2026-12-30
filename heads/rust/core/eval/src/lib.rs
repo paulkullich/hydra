@@ -1600,6 +1600,23 @@ impl Frame {
 }
 #[cfg(test)]
 #[test]
+fn distinct_keeps_first_occurrence_of_structural_values() {
+    let mut usage = Usage::default();
+    let mut rt = Machine::boundary(&mut usage);
+    let record = |n| Value::Record("Definition".into(), BTreeMap::from([
+        ("annotations".into(), Value::Map(vec![(
+            Value::Text("tags".into()), Value::Set(vec![Value::Int32(n)])
+        )])),
+    ]));
+    let values = Value::List(vec![record(2), record(1), record(2), record(3), record(1)]);
+    let xs = rt.input(&values).unwrap();
+    let result = rt.primitive(Primitive::Distinct, &[xs], MAX_DEPTH).unwrap();
+    assert_eq!(rt.output(&result, MAX_DEPTH).unwrap(),
+               Value::List(vec![record(2), record(1), record(3)]));
+}
+
+#[cfg(test)]
+#[test]
 fn shared_inputs_keep_only_equal_rows_and_charge_fuel() {
     let mut usage = Usage::default();
     let mut rt = Machine::boundary(&mut usage);
@@ -2438,7 +2455,31 @@ impl Machine<'_> {
                     } else {
                         (x, x)
                     };
-                    let (key, cost) = self.charged_key(k)?;
+                    // Distinct requires equality. A record containing a map,
+                    // set or either may have equality but lack an ordered Key.
+                    // Keep the indexed path for keys and the first occurrence
+                    // in both paths. Never swallow fuel or space exhaustion.
+                    self.room += self.returned.take();
+                    let before = self.room;
+                    let (key, cost) = match self.charged_key(k) {
+                        Err(Fault::Unsupported(kind)) if matches!(op, Distinct) && kind == "key type" => {
+                            self.room = before;
+                            // Check the first occurrence too (functions have no equality).
+                            self.equal(v, v, d)?;
+                            let mut seen = false;
+                            for prior in &out {
+                                if self.equal(prior, v, d)? {
+                                    seen = true;
+                                    break;
+                                }
+                            }
+                            if !seen {
+                                out.push(v.clone());
+                            }
+                            continue;
+                        }
+                        result => result?,
+                    };
                     bytes += cost;
                     if idx.insert(key, v.clone()).is_none() && matches!(op, Distinct) {
                         out.push(v.clone());
